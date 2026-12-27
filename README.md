@@ -10,7 +10,7 @@ NT-Seamless is decoupled into **9 focused repositories** under `PenguinTruck`:
 
 | Repository | License | Role |
 |---|---|---|
-| [**nt-seamless**](https://github.com/PenguinTruck/nt-seamless) *(this repo)* | MIT | Top-level Bottle Orchestrator (`orchestrator/`), PyQt6 desktop UI (`ui/`, `lsw-ui`), dual-engine `RealNT ↔ Wine` switcher, and `ROADMAP.md`. |
+| [**nt-seamless**](https://github.com/PenguinTruck/nt-seamless) *(this repo)* | **GPL-3.0** *(temp)* | Top-level Bottle Orchestrator (`orchestrator/`), PyQt5 desktop UI (`ui/`, `lsw-ui`), dual-engine `RealNT ↔ Wine` switcher, and `ROADMAP.md`. |
 | [**penguin-vgpu**](https://github.com/PenguinTruck/penguin-vgpu) | MIT | Paravirtualized Vulkan 1.3 GPU remoting stack (`nt-vk-host` + guest ICD `nt-vk-icd64.dll` + codegen RPC protocol), structured for future multi-guest & vGPU resource partitioning. |
 | [**nt-rail**](https://github.com/PenguinTruck/nt-rail) | MIT | Seamless Linux X11 compositor + FreeRDP 3 RAIL client (`nt-rail-client`), IVSHMEM WGC frame blitter, Porter-Duff layered overlay compositing, clipboard/file transfer + XDND, Z-order sync, cursor parking, and `nt_balloon.py`. |
 | [**nt-shm-agent**](https://github.com/PenguinTruck/nt-shm-agent) | MIT | Windows guest session agent (`nt-shm-agent.exe` + `nt-tsf64/32.dll`): per-window WGC capture, high-frequency input/Z-order/cursor-park, WASAPI `IAudioClient3` loopback + mic, and TSF IME bridge. |
@@ -38,7 +38,7 @@ make -C nt-audio
 make -C nt-fs
 make -C nt-gatefs
 
-# Launch the PyQt6 Bottle Manager UI (requires python3-pyqt6)
+# Launch the PyQt5 Bottle Manager UI (requires python3-pyqt5)
 ./nt-seamless/lsw-ui
 
 # Or use the Bottle Orchestrator CLI directly
@@ -53,4 +53,6 @@ make test
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Note that the optional offline `nt-fs-disk` backend lives in its own GPL-2.0-or-later repository ([PenguinTruck/nt-fs-disk](https://github.com/PenguinTruck/nt-fs-disk)).
+Temporarily licensed under **GPL-3.0** — see [LICENSE](LICENSE) — because the current scaffold desktop UI (`ui/lsw_ui.py`) uses `PyQt5` (GPL-3.0). Planned to switch back to MIT once the scaffold UI is replaced with a non-GPL frontend (e.g., `PySide6` LGPL-3.0 or a dedicated frontend).
+
+All 7 underlying core component repositories (`penguin-vgpu`, `nt-rail`, `nt-shm-agent`, `nt-audio`, `nt-fs`, `nt-registry`, `nt-gatefs`) are **MIT** with zero GPL dependencies. The optional offline `nt-fs-disk` backend lives in its own GPL-2.0-or-later repository ([PenguinTruck/nt-fs-disk](https://github.com/PenguinTruck/nt-fs-disk)).
