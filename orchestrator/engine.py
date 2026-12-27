@@ -8,8 +8,6 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT / "ui") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "ui"))
 for _reg_dir in (
     os.environ.get("NT_REGISTRY_DIR"),
     str(REPO_ROOT.parent / "nt-registry"),
@@ -18,7 +16,7 @@ for _reg_dir in (
     if _reg_dir and Path(_reg_dir).is_dir() and _reg_dir not in sys.path:
         sys.path.insert(0, _reg_dir)
 
-import backend as bk  # noqa: E402
+from . import backend as bk  # noqa: E402
 from registry import nt_reg  # noqa: E402
 
 from .manifest import (  # noqa: E402

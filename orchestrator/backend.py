@@ -666,8 +666,9 @@ def list_bottles() -> list[BottleInfo]:
             mnt_path = str(mnt_dir)
             if "nt-fs-host" in fst or "fuse" in fst:
                 mnt_kind = "live"
-                rs = _run([NT_FS_HOST, "--status", str(mnt_dir)], check=False, timeout=3)
-                live_status = (rs.stdout or rs.stderr).strip()
+                if os.path.isfile(NT_FS_HOST):
+                    rs = _run([NT_FS_HOST, "--status", str(mnt_dir)], check=False, timeout=3)
+                    live_status = (rs.stdout or rs.stderr).strip()
             else:
                 mnt_kind = fst or "mounted"
 
@@ -1677,8 +1678,9 @@ def swap_cmd(image: str, subargs: list[str]) -> dict[str, Any]:
 def _import_orch() -> tuple[Any, Any]:
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
-    if str(REPO_ROOT / "storage") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "storage"))
+    for _reg_dir in (os.environ.get("NT_REGISTRY_DIR"), str(SIBLING_ROOT / "nt-registry"), str(REPO_ROOT / "storage")):
+        if _reg_dir and Path(_reg_dir).is_dir() and _reg_dir not in sys.path:
+            sys.path.insert(0, _reg_dir)
     from orchestrator import engine as orch_engine  # type: ignore
     from registry import nt_reg  # type: ignore
     return orch_engine, nt_reg
