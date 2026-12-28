@@ -1155,7 +1155,11 @@ def _sync_place_bookmark(name: str, mnt: Path | str, present: bool) -> None:
     _run(cmd, check=False, timeout=5)
 
 
-def unmount_offline(name: str, log: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
+def unmount_offline(
+    name: str,
+    keep_place: bool = False,
+    log: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
     bottles = {b.name: b for b in list_bottles()}
     b = bottles.get(name)
     if not b:
@@ -1170,7 +1174,8 @@ def unmount_offline(name: str, log: Optional[Callable[[str], None]] = None) -> d
         j = {"ok": False, "error": (r.stderr or r.stdout).strip()}
     if not j.get("ok"):
         raise BackendError(j.get("error") or "lsw mount down 失敗")
-    _sync_place_bookmark(name, b.mountpoint or _mount_dir_for(name), present=False)
+    if not keep_place:
+        _sync_place_bookmark(name, b.mountpoint or _mount_dir_for(name), present=False)
     if log:
         n2c = len(j.get("recorded_2c", []))
         log(f"卸載完成{f'（2c 審核記錄了 {n2c} 筆 C:\\Windows 變更）' if n2c else ''}")
@@ -1282,7 +1287,11 @@ def mount_live(
     return str(mnt)
 
 
-def unmount_live(name: str, log: Optional[Callable[[str], None]] = None) -> None:
+def unmount_live(
+    name: str,
+    keep_place: bool = False,
+    log: Optional[Callable[[str], None]] = None,
+) -> None:
     mnt = _mount_dir_for(name)
     if not _is_mountpoint(mnt):
         return
@@ -1293,7 +1302,8 @@ def unmount_live(name: str, log: Optional[Callable[[str], None]] = None) -> None
         raise BackendError(f"卸載 {mnt} 失敗（可能有程式仍在使用中）: {r.stderr.strip()}")
     # Clean up host process if still lingering
     _kill_pids(_pgrep_pids(f"nt-fs-host.*{mnt}"))
-    _sync_place_bookmark(name, mnt, present=False)
+    if not keep_place:
+        _sync_place_bookmark(name, mnt, present=False)
 
 
 def unmount_any(name: str, log: Optional[Callable[[str], None]] = None) -> None:
@@ -1347,9 +1357,9 @@ def start_bottle(
 
     # 1. If in Wine mode or offline-mounted, sync Wine registry & unmount cleanly before QEMU starts
     if b.runner == "wine" or b.wine_active:
-        switch_runner(name, "realnt", sync_registry=True, log=log)
+        switch_runner(name, "realnt", sync_registry=True, keep_place=auto_mount_live, log=log)
     elif b.mount_kind in ("ntfs3", "disk"):
-        unmount_offline(name, log=log)
+        unmount_offline(name, keep_place=auto_mount_live, log=log)
 
     # 2. If waking from Hibernate while nt-fs-host is mounted in suspended mode, release nt-fs-disk first!
     waking_from_hibernate = b.managed_save
@@ -1458,7 +1468,12 @@ def hibernate_bottle(name: str, log: Optional[Callable[[str], None]] = None) -> 
         log(f"'{b.vm_name}' 已進入休眠！RAM 已釋放，且 C:\\ 仍可透過休眠佇列/3D 時空分裂操作。")
 
 
-def shutdown_bottle(name: str, force: bool = False, log: Optional[Callable[[str], None]] = None) -> None:
+def shutdown_bottle(
+    name: str,
+    force: bool = False,
+    auto_mount_offline: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+) -> None:
     bottles = {b.name: b for b in list_bottles()}
     b = bottles.get(name)
     if not b:
@@ -1499,12 +1514,25 @@ def shutdown_bottle(name: str, force: bool = False, log: Optional[Callable[[str]
                 log("等待關機超過 45 秒，Windows 可能仍在關機中")
             return
 
-    # Unmount live nt-fs-host cleanly once VM is off
+    # Unmount live nt-fs-host cleanly once VM is off.
+    # On clean shutdown, hand off seamlessly to offline mount so the sidebar entry
+    # stays in the exact same spot and remains browsable while Windows is off.
+    handoff_offline = (not force) and auto_mount_offline
+    unmounted_ok = True
     try:
-        unmount_live(name, log=log)
+        unmount_live(name, keep_place=handoff_offline, log=log)
     except BackendError as e:
+        unmounted_ok = False
         if log:
             log(f"提示：{e}")
+
+    if handoff_offline and unmounted_ok:
+        try:
+            mount_offline(name, backend="auto", log=log)
+        except BackendError as e:
+            _sync_place_bookmark(name, _mount_dir_for(name), present=False)
+            if log:
+                log(f"提示：關機後自動切換離線掛載略過（{e}）")
     if log:
         log(f"'{b.vm_name}' 已關機")
 
@@ -1745,10 +1773,18 @@ def switch_runner(
     target_runner: str,
     sync_registry: bool = True,
     backend: str = "auto",
+    keep_place: bool = False,
     log: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     orch, _ = _import_orch()
-    return orch.switch_runner(name, target_runner, sync_registry=sync_registry, backend=backend, log=log)
+    return orch.switch_runner(
+        name,
+        target_runner,
+        sync_registry=sync_registry,
+        backend=backend,
+        keep_place=keep_place,
+        log=log,
+    )
 
 
 def stop_wine(name: str, log: Optional[Callable[[str], None]] = None) -> dict[str, Any]:

@@ -113,6 +113,7 @@ def switch_runner(
     *,
     sync_registry: bool = True,
     backend: str = "auto",
+    keep_place: bool = False,
     log: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     """Zero-conversion Bottle runner switch between `realnt` (KVM/RAIL) and `wine` (native ntfs3).
@@ -197,7 +198,7 @@ def switch_runner(
                 if log:
                     log(f"已暫存 Wine 登錄檔變更 ({reg_result.get('stats')})，下次 RealNT 開機自動套用")
         if b.mount_kind in ("ntfs3", "disk"):
-            bk.unmount_offline(b.name, log=log)
+            bk.unmount_offline(b.name, keep_place=keep_place, log=log)
         m.runner = "realnt"
         m.last_runner_switch_at = int(time.time())
         save_manifest(m)
