@@ -1566,6 +1566,7 @@ def launch_rail_app(
     use_shm: bool = True,
     use_vsock_video: bool = True,
     cursor_park: str = "monitor",
+    rdp_transport: str = "auto",
     user: str = "dev",
     password: str = "dev",
     log: Optional[Callable[[str], None]] = None,
@@ -1583,45 +1584,65 @@ def launch_rail_app(
     if b.has_balloon:
         ensure_balloon(b.vm_name, log=log)
 
+    mode = (rdp_transport or "auto").strip().lower()
+    if mode not in ("auto", "vsock", "tcp"):
+        mode = "auto"
+
     ip = b.ip or get_vm_ip(b.vm_name)
 
-    # Fast path: if an active nt-rail-client is already connected (VSOCK or TCP), launch via its
-    # live RAIL channel (zero RDP disconnect, zero screen flash, zero Vulkan swapchain tear-down!)
+    # Fast path: if an active nt-rail-client matching the selected transport is already connected,
+    # launch via its live RAIL channel (zero RDP disconnect, zero screen flash, zero Vulkan tear-down!)
     rdir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
     ctl_candidates = []
-    if b.vsock_cid > 0:
+    if mode in ("auto", "vsock") and b.vsock_cid > 0:
         ctl_candidates.append(os.path.join(rdir, f"nt-rail-vsock-{b.vsock_cid}.sock"))
-    if ip:
+    if mode in ("auto", "tcp") and ip:
         ctl_candidates.append(os.path.join(rdir, f"nt-rail-{ip}.sock"))
-    for ctl_sock in ctl_candidates:
-        if not os.path.exists(ctl_sock):
-            continue
-        try:
-            sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sk.settimeout(1.5)
-            sk.connect(ctl_sock)
-            payload = f"EXEC\t{app_exe}\t{app_args.strip()}\n".encode("utf-8")
-            sk.sendall(payload)
-            resp = sk.recv(64).decode("utf-8", "ignore").strip()
-            sk.close()
-            if resp == "OK":
-                if log:
-                    log(f"已透過現有 RAIL 連線秒開（零閃屏）: {app_exe} {app_args}")
-                return 0
-        except OSError:
-            pass
+    if app_exe:
+        for ctl_sock in ctl_candidates:
+            if not os.path.exists(ctl_sock):
+                continue
+            try:
+                sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sk.settimeout(1.5)
+                sk.connect(ctl_sock)
+                payload = f"EXEC\t{app_exe}\t{app_args.strip()}\n".encode("utf-8")
+                sk.sendall(payload)
+                resp = sk.recv(64).decode("utf-8", "ignore").strip()
+                sk.close()
+                if resp == "OK":
+                    if log:
+                        log(f"已透過現有 RAIL 連線秒開（零閃屏）: {app_exe} {app_args}")
+                    return 0
+            except OSError:
+                pass
 
-    use_vsock_rdp = (b.vsock_cid > 0 and _probe_vsock_rdp(b.vsock_cid))
+    if mode == "vsock":
+        if b.vsock_cid <= 0 or not _probe_vsock_rdp(b.vsock_cid):
+            raise BackendError(
+                f"AF_VSOCK 本機轉發通道未就緒（cid={b.vsock_cid}, port=3389）；"
+                "請確認已部署 nt-vsock-rdp.exe 或改選「自動 / RDP 模式」"
+            )
+        use_vsock_rdp = True
+    elif mode == "tcp":
+        use_vsock_rdp = False
+    else:
+        use_vsock_rdp = (b.vsock_cid > 0 and _probe_vsock_rdp(b.vsock_cid))
+
     if use_vsock_rdp:
-        args = [NT_RAIL_CLIENT, "--vsock-cid", str(b.vsock_cid), "--user", user, "--pass", password, "--app", app_exe]
+        args = [NT_RAIL_CLIENT, "--vsock-cid", str(b.vsock_cid), "--user", user, "--pass", password]
         transport_desc = f"AF_VSOCK cid={b.vsock_cid}"
     else:
         if not ip:
             raise BackendError(f"尚無法取得 {b.vm_name} IP 且 AF_VSOCK 3389 未就緒（請等幾秒重試或部署 nt-vsock-rdp.exe）")
-        args = [NT_RAIL_CLIENT, "--host", ip, "--user", user, "--pass", password, "--app", app_exe]
-        transport_desc = ip
-    if app_args.strip():
-        args += ["--cmd", app_args.strip()]
+        args = [NT_RAIL_CLIENT, "--host", ip, "--user", user, "--pass", password]
+        transport_desc = f"TCP {ip}"
+    if app_exe:
+        args += ["--app", app_exe]
+        if app_args.strip():
+            args += ["--cmd", app_args.strip()]
+    else:
+        args += ["--attach", "--allow-all"]
 
     shm_path = b.shmem_path
     if use_shm and shm_path and os.path.exists(shm_path):
@@ -1999,12 +2020,48 @@ def send_rail_ctl(name: str, line: str) -> bool:
     return False
 
 
+def reconnect_rail_transport(
+    name: str,
+    gpu: str = "nvidia",
+    use_shm: bool = True,
+    use_vsock_video: bool = True,
+    cursor_park: str = "monitor",
+    rdp_transport: str = "auto",
+    log: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Seamlessly restart nt-rail-client with the chosen transport/display settings using --attach."""
+    bottles = {b.name: b for b in list_bottles()}
+    b = bottles.get(name)
+    if not b:
+        raise BackendError(f"找不到 Bottle: {name}")
+    if b.state != "running":
+        raise BackendError(f"'{b.vm_name}' 尚未開機（目前為 {b.state}）")
+    pids = _pgrep_pids(f"nt-rail-client.*({b.shmem_path}|--vsock-cid {b.vsock_cid}|{b.ip or 'NOIP'})")
+    if pids:
+        if log:
+            log(f"切換畫面傳輸通道 ({rdp_transport})，無縫重連中（保留已開啟的 Windows 視窗）...")
+        _kill_pids(pids)
+        time.sleep(0.8)
+    return launch_rail_app(
+        name,
+        app_exe="",
+        app_args="",
+        gpu=gpu,
+        use_shm=use_shm,
+        use_vsock_video=use_vsock_video,
+        cursor_park=cursor_park,
+        rdp_transport=rdp_transport,
+        log=log,
+    )
+
+
 def open_default_browser_settings(
     name: str,
     gpu: str = "nvidia",
     use_shm: bool = True,
     use_vsock_video: bool = True,
     cursor_park: str = "monitor",
+    rdp_transport: str = "auto",
     log: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     """Para-Automated wizard step: fast-check status (only register+DISM if missing), then deep-link to NTSeamlessBrowser via RAIL."""
@@ -2025,6 +2082,7 @@ def open_default_browser_settings(
         use_shm=use_shm,
         use_vsock_video=use_vsock_video,
         cursor_park=cursor_park,
+        rdp_transport=rdp_transport,
         log=log,
     )
     return st
@@ -2069,6 +2127,7 @@ def test_browser_handoff(
     use_shm: bool = True,
     use_vsock_video: bool = True,
     cursor_park: str = "monitor",
+    rdp_transport: str = "auto",
     log: Optional[Callable[[str], None]] = None,
 ) -> int:
     """Launch a URL via Windows Shell (`cmd /c start "" <url>`) over RAIL to verify real default-browser handoff."""
@@ -2082,6 +2141,7 @@ def test_browser_handoff(
         use_shm=use_shm,
         use_vsock_video=use_vsock_video,
         cursor_park=cursor_park,
+        rdp_transport=rdp_transport,
         log=log,
     )
 
@@ -2180,6 +2240,7 @@ def launch_bottle_app(
     use_shm: bool = True,
     use_vsock_video: bool = True,
     cursor_park: str = "monitor",
+    rdp_transport: str = "auto",
     log: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     orch, _ = _import_orch()
@@ -2191,6 +2252,7 @@ def launch_bottle_app(
         use_shm=use_shm,
         use_vsock_video=use_vsock_video,
         cursor_park=cursor_park,
+        rdp_transport=rdp_transport,
         log=log,
     )
 

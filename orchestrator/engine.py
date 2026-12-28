@@ -228,6 +228,7 @@ def exec_app(
     use_shm: bool = True,
     use_vsock_video: bool = True,
     cursor_park: str = "monitor",
+    rdp_transport: str = "auto",
     wait: bool = False,
     log: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
@@ -279,6 +280,7 @@ def exec_app(
         use_shm=use_shm,
         use_vsock_video=use_vsock_video,
         cursor_park=cursor_park,
+        rdp_transport=rdp_transport,
         log=log,
     )
     return {"ok": True, "runner": "realnt", "pid": pid, "exe": app_exe, "args": app_args}
