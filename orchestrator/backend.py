@@ -68,6 +68,12 @@ DEPLOY_SHM_SH = _resolve_tool("DEPLOY_SHM_SH", "nt-shm-agent/scripts/deploy-shm-
 DEPLOY_GPU_SH = _resolve_tool("DEPLOY_GPU_SH", "penguin-vgpu/guests/windows/deploy-gpu-icd.sh", "deploy-gpu-icd.sh")
 MOUNT_INSTALL_SH = _resolve_tool("MOUNT_INSTALL_SH", "nt-fs/mount/install.sh", "storage/mount/install.sh")
 MOUNT_DIR = Path(MOUNT_INSTALL_SH).parent
+PENGUIN_PROVIDER_BIN = _resolve_tool(
+    "PENGUIN_PROVIDER_BIN",
+    "penguin-providers/penguin-provider",
+    "penguin-providers/penguin-provider",
+    "penguin-provider",
+)
 
 PROTECTED_BOTTLES = {"dev1", "base"}
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
@@ -1132,9 +1138,21 @@ def mount_offline(
         j = {"ok": False, "error": (r.stderr or r.stdout).strip()}
     if not j.get("ok"):
         raise BackendError(j.get("error") or "lsw mount up 失敗")
+    _sync_place_bookmark(name, mnt, present=True)
     if log:
         log(f"掛載成功 ({j.get('backend')}): {mnt}")
     return j
+
+
+def _sync_place_bookmark(name: str, mnt: Path | str, present: bool) -> None:
+    """Optionally register/remove the Bottle C:\\ mount in Linux file-manager sidebars via penguin-providers."""
+    if not PENGUIN_PROVIDER_BIN or not os.path.isfile(PENGUIN_PROVIDER_BIN):
+        return
+    entry_id = f"bottle-{name}"
+    cmd = [PENGUIN_PROVIDER_BIN, "places", "add" if present else "remove", "--id", entry_id, "--path", str(mnt)]
+    if present:
+        cmd += ["--label", f"{name} (Windows C:)", "--icon", "drive-harddisk"]
+    _run(cmd, check=False, timeout=5)
 
 
 def unmount_offline(name: str, log: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
@@ -1152,6 +1170,7 @@ def unmount_offline(name: str, log: Optional[Callable[[str], None]] = None) -> d
         j = {"ok": False, "error": (r.stderr or r.stdout).strip()}
     if not j.get("ok"):
         raise BackendError(j.get("error") or "lsw mount down 失敗")
+    _sync_place_bookmark(name, b.mountpoint or _mount_dir_for(name), present=False)
     if log:
         n2c = len(j.get("recorded_2c", []))
         log(f"卸載完成{f'（2c 審核記錄了 {n2c} 筆 C:\\Windows 變更）' if n2c else ''}")
@@ -1252,10 +1271,12 @@ def mount_live(
     while time.monotonic() - t0 < 10.0:
         rs = _run([NT_FS_HOST, "--status", str(mnt)], check=False, timeout=3)
         if "Windows serves" in rs.stdout:
+            _sync_place_bookmark(name, mnt, present=True)
             if log:
                 log(f"Live C:\\ 連線完成 (-T {access_mode}): {mnt}")
             return str(mnt)
         time.sleep(0.3)
+    _sync_place_bookmark(name, mnt, present=True)
     if log:
         log(f"nt-fs-host 已掛載於 {mnt}（等待 Windows 端連線中）")
     return str(mnt)
@@ -1272,6 +1293,7 @@ def unmount_live(name: str, log: Optional[Callable[[str], None]] = None) -> None
         raise BackendError(f"卸載 {mnt} 失敗（可能有程式仍在使用中）: {r.stderr.strip()}")
     # Clean up host process if still lingering
     _kill_pids(_pgrep_pids(f"nt-fs-host.*{mnt}"))
+    _sync_place_bookmark(name, mnt, present=False)
 
 
 def unmount_any(name: str, log: Optional[Callable[[str], None]] = None) -> None:
