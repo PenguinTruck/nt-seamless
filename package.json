@@ -1,0 +1,14 @@
+{
+  "name": "nt-seamless",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "NT-Seamless Bottle Orchestrator, CLI, and JSON-RPC backend (Bun/TypeScript).",
+  "bin": {
+    "nt-bottle": "./nt-bottle"
+  },
+  "scripts": {
+    "test": "bun test",
+    "check": "bun build --target=bun --outdir=/tmp/ns-check src/cli.ts"
+  }
+}

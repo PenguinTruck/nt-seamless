@@ -1,8 +1,10 @@
 test:
-	python3 -m py_compile orchestrator/*.py
-	python3 orchestrator/tests/test_orchestrator.py
+	bun test
+
+check:
+	bun build --target=bun --outdir=/tmp/ns-check src/cli.ts && rm -rf /tmp/ns-check
 
 clean:
-	rm -rf __pycache__ orchestrator/__pycache__ orchestrator/tests/__pycache__
+	rm -rf node_modules /tmp/ns-check
 
-.PHONY: test clean
+.PHONY: test check clean
