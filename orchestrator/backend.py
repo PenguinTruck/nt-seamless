@@ -2031,13 +2031,31 @@ def open_default_browser_settings(
 
 
 def close_default_browser_settings(name: str, log: Optional[Callable[[str], None]] = None) -> None:
-    """Close Windows Settings cleanly after user clicks 'Set default'."""
+    """Close Windows Settings cleanly via native taskkill.exe (~50 ms, zero PowerShell timeout)."""
     bottles = {b.name: b for b in list_bottles()}
     b = bottles.get(name)
     if not b or b.state != "running":
         return
     try:
-        _qga_exec_ps(b.vm_name, "Stop-Process -Name SystemSettings -EA SilentlyContinue", timeout=8.0)
+        ret = _qga_cmd(
+            b.vm_name,
+            {
+                "execute": "guest-exec",
+                "arguments": {
+                    "path": r"C:\Windows\System32\taskkill.exe",
+                    "arg": ["/F", "/IM", "SystemSettings.exe"],
+                    "capture-output": True,
+                },
+            },
+            timeout=5.0,
+        )
+        pid = ret.get("pid")
+        if pid:
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 4.0:
+                if _qga_cmd(b.vm_name, {"execute": "guest-exec-status", "arguments": {"pid": pid}}, timeout=5.0).get("exited"):
+                    break
+                time.sleep(0.05)
         if log:
             log("已自動關閉 Windows 預設應用程式設定視窗。")
     except Exception:
