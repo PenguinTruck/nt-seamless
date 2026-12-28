@@ -64,6 +64,7 @@ NT_RAIL_CLIENT = _resolve_tool("NT_RAIL_CLIENT", "nt-rail/nt-rail-client", "linu
 NT_AUDIO_HOST = _resolve_tool("NT_AUDIO_HOST", "nt-audio/nt-audio-host", "audio/nt-audio-host", "nt-audio-host")
 NT_VK_HOST = _resolve_tool("NT_VK_HOST", "penguin-vgpu/host/nt-vk-host", "gpu/nt-vk-host", "nt-vk-host")
 NT_BALLOON = _resolve_tool("NT_BALLOON", "nt-rail/src/nt_balloon.py", "linux-client/nt_balloon.py")
+NT_URL_OPEN_EXE = _resolve_tool("NT_URL_OPEN_EXE", "nt-shm-agent/nt-url-open.exe", "win-agent/nt-url-open.exe")
 DEPLOY_SHM_SH = _resolve_tool("DEPLOY_SHM_SH", "nt-shm-agent/scripts/deploy-shm-agent.sh", "deploy-shm-agent.sh")
 DEPLOY_GPU_SH = _resolve_tool("DEPLOY_GPU_SH", "penguin-vgpu/guests/windows/deploy-gpu-icd.sh", "deploy-gpu-icd.sh")
 MOUNT_INSTALL_SH = _resolve_tool("MOUNT_INSTALL_SH", "nt-fs/mount/install.sh", "storage/mount/install.sh")
@@ -1703,6 +1704,296 @@ def open_spice_viewer(name: str, log: Optional[Callable[[str], None]] = None) ->
         stderr=subprocess.DEVNULL,
         env=env,
         start_new_session=True,
+    )
+
+
+def _qga_cmd(vm_name: str, payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+    r = _run(VIRSH + ["qemu-agent-command", vm_name, json.dumps(payload)], timeout=int(timeout))
+    return json.loads(r.stdout).get("return", {})
+
+
+def _qga_upload_file(vm_name: str, local_path: str, guest_path: str) -> None:
+    data = Path(local_path).read_bytes()
+    h = _qga_cmd(vm_name, {"execute": "guest-file-open", "arguments": {"path": guest_path, "mode": "wb"}})
+    try:
+        for i in range(0, len(data), 48 * 1024):
+            chunk = base64.b64encode(data[i : i + 48 * 1024]).decode("ascii")
+            _qga_cmd(vm_name, {"execute": "guest-file-write", "arguments": {"handle": h, "buf-b64": chunk}})
+    finally:
+        _qga_cmd(vm_name, {"execute": "guest-file-close", "arguments": {"handle": h}})
+
+
+def _qga_exec_ps(vm_name: str, script: str, timeout: float = 20.0) -> tuple[int, str, str]:
+    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    ret = _qga_cmd(
+        vm_name,
+        {
+            "execute": "guest-exec",
+            "arguments": {
+                "path": "powershell.exe",
+                "arg": ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                "capture-output": True,
+            },
+        },
+        timeout=timeout,
+    )
+    pid = ret["pid"]
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        st = _qga_cmd(vm_name, {"execute": "guest-exec-status", "arguments": {"pid": pid}}, timeout=10.0)
+        if st.get("exited"):
+            out = base64.b64decode(st.get("out-data", "")).decode("utf-8", "replace")
+            err = base64.b64decode(st.get("err-data", "")).decode("utf-8", "replace")
+            return int(st.get("exitcode", -1)), out, err
+        time.sleep(0.12)
+    raise BackendError(f"QGA PowerShell 執行逾時 ({timeout}s)")
+
+
+_DEFAULT_ASSOC_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<DefaultAssociations>
+  <Association Identifier="http" ProgId="NTSeamlessURL" ApplicationName="NT-Seamless Linux Browser" />
+  <Association Identifier="https" ProgId="NTSeamlessURL" ApplicationName="NT-Seamless Linux Browser" />
+  <Association Identifier="mailto" ProgId="NTSeamlessURL" ApplicationName="NT-Seamless Linux Browser" />
+</DefaultAssociations>
+"""
+
+
+def get_default_browser_status(name: str) -> dict[str, Any]:
+    """Query Windows guest for NTSeamlessBrowser registration and active http/https default ProgId."""
+    bottles = {b.name: b for b in list_bottles()}
+    b = bottles.get(name)
+    if not b:
+        raise BackendError(f"找不到 Bottle: {name}")
+    if b.state != "running":
+        return {
+            "vm_running": False,
+            "registered": False,
+            "exe_present": False,
+            "http_progid": "",
+            "https_progid": "",
+            "is_default": False,
+        }
+    ps = r"""
+$reg = $false
+try {
+    $v = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\RegisteredApplications' -Name 'NTSeamlessBrowser' -ErrorAction Stop).NTSeamlessBrowser
+    if ($v) { $reg = $true }
+} catch {}
+$exe = Test-Path 'C:\nt-seamless\nt-url-open.exe'
+$httpId = ''
+$httpsId = ''
+$sids = Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[0-9-]+$' }
+foreach ($s in $sids) {
+    $sid = $s.PSChildName
+    foreach ($scheme in @('http','https')) {
+        $found = ''
+        foreach ($sub in @('UserChoiceLatest\ProgId','UserChoice')) {
+            $p = "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$scheme\$sub"
+            if (Test-Path $p) {
+                $val = (Get-ItemProperty -Path $p -ErrorAction SilentlyContinue).ProgId
+                if ($val) { $found = "$val"; break }
+            }
+        }
+        if ($found) {
+            if ($scheme -eq 'http') { $httpId = $found }
+            if ($scheme -eq 'https') { $httpsId = $found }
+        }
+    }
+}
+@{
+    registered = $reg
+    exe_present = $exe
+    http_progid = $httpId
+    https_progid = $httpsId
+} | ConvertTo-Json -Compress
+"""
+    rc, out, err = _qga_exec_ps(b.vm_name, ps, timeout=12.0)
+    if rc != 0:
+        raise BackendError(f"無法查詢預設瀏覽器狀態: {(err or out).strip()}")
+    data = json.loads(out.strip().splitlines()[-1])
+    http_id = str(data.get("http_progid") or "")
+    https_id = str(data.get("https_progid") or "")
+    reg = bool(data.get("registered"))
+    exe_ok = bool(data.get("exe_present"))
+    return {
+        "vm_running": True,
+        "registered": reg,
+        "exe_present": exe_ok,
+        "http_progid": http_id,
+        "https_progid": https_id,
+        "is_default": reg and exe_ok and http_id.lower() == "ntseamlessurl" and https_id.lower() == "ntseamlessurl",
+    }
+
+
+def ensure_url_open_registered(
+    name: str,
+    import_dism_default: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """Upload nt-url-open.exe and register NTSeamlessBrowser (+ optional DISM DefaultAppAssociations)."""
+    bottles = {b.name: b for b in list_bottles()}
+    b = bottles.get(name)
+    if not b:
+        raise BackendError(f"找不到 Bottle: {name}")
+    if b.state != "running":
+        raise BackendError(f"'{b.vm_name}' 尚未開機（目前為 {b.state}）")
+    if not os.path.isfile(NT_URL_OPEN_EXE):
+        raise BackendError(f"找不到 {NT_URL_OPEN_EXE}，請先編譯 nt-url-open.exe")
+
+    if log:
+        log(f"部署並註冊 NTSeamlessBrowser 到 {b.vm_name} ...")
+    ret_mk = _qga_cmd(
+        b.vm_name,
+        {"execute": "guest-exec", "arguments": {"path": "cmd.exe", "arg": ["/c", r"if not exist C:\nt-seamless mkdir C:\nt-seamless"], "capture-output": True}},
+        timeout=15.0,
+    )
+    t_mk = time.monotonic()
+    while time.monotonic() - t_mk < 15.0:
+        if _qga_cmd(b.vm_name, {"execute": "guest-exec-status", "arguments": {"pid": ret_mk["pid"]}}, timeout=10.0).get("exited"):
+            break
+        time.sleep(0.1)
+    _qga_upload_file(b.vm_name, NT_URL_OPEN_EXE, r"C:\nt-seamless\nt-url-open.exe")
+
+    dism_flag = "$true" if import_dism_default else "$false"
+    ps = f"""
+$ErrorActionPreference = 'Stop'
+icacls C:\\nt-seamless /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" /Q | Out-Null
+New-Item -Path 'HKLM:\\SOFTWARE\\Classes\\NTSeamlessURL\\shell\\open\\command' -Force | Out-Null
+Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Classes\\NTSeamlessURL' -Name '(default)' -Value 'NT-Seamless Linux Browser URL'
+Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Classes\\NTSeamlessURL' -Name 'URL Protocol' -Value ''
+Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Classes\\NTSeamlessURL\\shell\\open\\command' -Name '(default)' -Value '"C:\\nt-seamless\\nt-url-open.exe" "%1"'
+$cap = 'HKLM:\\SOFTWARE\\Clients\\StartMenuInternet\\NTSeamlessBrowser\\Capabilities'
+New-Item -Path "$cap\\URLAssociations" -Force | Out-Null
+New-Item -Path 'HKLM:\\SOFTWARE\\Clients\\StartMenuInternet\\NTSeamlessBrowser\\shell\\open\\command' -Force | Out-Null
+Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Clients\\StartMenuInternet\\NTSeamlessBrowser' -Name '(default)' -Value 'NT-Seamless Linux Browser'
+Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Clients\\StartMenuInternet\\NTSeamlessBrowser\\shell\\open\\command' -Name '(default)' -Value '"C:\\nt-seamless\\nt-url-open.exe"'
+Set-ItemProperty -Path $cap -Name 'ApplicationName' -Value 'NT-Seamless Linux Browser'
+Set-ItemProperty -Path $cap -Name 'ApplicationDescription' -Value 'Open web links directly in the Linux host default browser via AF_VSOCK'
+Set-ItemProperty -Path "$cap\\URLAssociations" -Name 'http' -Value 'NTSeamlessURL'
+Set-ItemProperty -Path "$cap\\URLAssociations" -Name 'https' -Value 'NTSeamlessURL'
+Set-ItemProperty -Path "$cap\\URLAssociations" -Name 'mailto' -Value 'NTSeamlessURL'
+New-Item -Path 'HKLM:\\SOFTWARE\\RegisteredApplications' -Force | Out-Null
+Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\RegisteredApplications' -Name 'NTSeamlessBrowser' -Value 'Software\\Clients\\StartMenuInternet\\NTSeamlessBrowser\\Capabilities'
+$dismOk = $false
+if ({dism_flag}) {{
+    $baseXmlPath = 'C:\\Windows\\System32\\OEMDefaultAssociations.xml'
+    $exportXmlPath = 'C:\\nt-seamless\\oem-base-export.xml'
+    $mergedXmlPath = 'C:\\nt-seamless\\default-browser-assoc.xml'
+    [xml]$doc = $null
+    if (Test-Path $baseXmlPath) {{
+        try {{
+            [xml]$cand = Get-Content -Path $baseXmlPath -Raw -Encoding UTF8
+            if ($cand.DefaultAssociations -and @($cand.DefaultAssociations.Association).Count -ge 10) {{
+                $doc = $cand
+            }}
+        }} catch {{}}
+    }}
+    if ($null -eq $doc) {{
+        $pe = Start-Process -FilePath "$env:SystemRoot\\System32\\Dism.exe" -ArgumentList '/Online',"/Export-DefaultAppAssociations:$exportXmlPath" -Wait -PassThru -WindowStyle Hidden
+        if ($pe.ExitCode -eq 0 -and (Test-Path $exportXmlPath)) {{
+            try {{ [xml]$doc = Get-Content -Path $exportXmlPath -Raw -Encoding UTF8 }} catch {{}}
+        }}
+    }}
+    if ($null -eq $doc -or -not $doc.DefaultAssociations) {{
+        $doc = New-Object System.Xml.XmlDocument
+        $decl = $doc.CreateXmlDeclaration('1.0', 'UTF-8', $null)
+        $doc.AppendChild($decl) | Out-Null
+        $doc.AppendChild($doc.CreateElement('DefaultAssociations')) | Out-Null
+    }}
+    $root = $doc.DefaultAssociations
+    foreach ($id in @('http','https','mailto')) {{
+        foreach ($old in @($root.SelectNodes("Association[@Identifier='$id']"))) {{
+            $root.RemoveChild($old) | Out-Null
+        }}
+        $el = $doc.CreateElement('Association')
+        $el.SetAttribute('Identifier', $id)
+        $el.SetAttribute('ProgId', 'NTSeamlessURL')
+        $el.SetAttribute('ApplicationName', 'NT-Seamless Linux Browser')
+        $root.AppendChild($el) | Out-Null
+    }}
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $sw = New-Object System.IO.StreamWriter($mergedXmlPath, $false, $utf8NoBom)
+    $doc.Save($sw)
+    $sw.Close()
+    $p = Start-Process -FilePath "$env:SystemRoot\\System32\\Dism.exe" -ArgumentList '/Online',"/Import-DefaultAppAssociations:$mergedXmlPath" -Wait -PassThru -WindowStyle Hidden
+    $dismOk = ($p.ExitCode -eq 0)
+}}
+Write-Output ("DISM_OK=" + $dismOk)
+"""
+    rc, out, err = _qga_exec_ps(b.vm_name, ps, timeout=45.0)
+    if rc != 0:
+        raise BackendError(f"註冊 NTSeamlessBrowser 失敗: {(err or out).strip()}")
+    st = get_default_browser_status(name)
+    st["dism_imported"] = "DISM_OK=True" in out
+    if log:
+        log(f"註冊完成（DISM 預設關聯={'成功' if st['dism_imported'] else '略過'}，目前 https={st['https_progid'] or '未設'}）")
+    return st
+
+
+def open_default_browser_settings(
+    name: str,
+    gpu: str = "nvidia",
+    use_shm: bool = True,
+    use_vsock_video: bool = True,
+    cursor_park: str = "monitor",
+    log: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """Para-Automated wizard step: ensure registered, then deep-link directly to NTSeamlessBrowser Default Apps page via RAIL."""
+    st = ensure_url_open_registered(name, import_dism_default=True, log=log)
+    if st.get("is_default"):
+        if log:
+            log("NTSeamlessBrowser 已是預設瀏覽器，無需開啟設定視窗。")
+        return st
+    if log:
+        log("透過 RAIL 投影 Windows 預設應用程式頁面 (NTSeamlessBrowser) ...")
+    launch_rail_app(
+        name,
+        r"C:\nt-seamless\nt-url-open.exe",
+        "--open-default-settings",
+        gpu=gpu,
+        use_shm=use_shm,
+        use_vsock_video=use_vsock_video,
+        cursor_park=cursor_park,
+        log=log,
+    )
+    return st
+
+
+def close_default_browser_settings(name: str, log: Optional[Callable[[str], None]] = None) -> None:
+    """Close Windows Settings cleanly after user clicks 'Set default'."""
+    bottles = {b.name: b for b in list_bottles()}
+    b = bottles.get(name)
+    if not b or b.state != "running":
+        return
+    try:
+        _qga_exec_ps(b.vm_name, "Stop-Process -Name SystemSettings -EA SilentlyContinue", timeout=8.0)
+        if log:
+            log("已自動關閉 Windows 預設應用程式設定視窗。")
+    except Exception:
+        pass
+
+
+def test_browser_handoff(
+    name: str,
+    url: str = "https://github.com/PenguinTruck",
+    gpu: str = "nvidia",
+    use_shm: bool = True,
+    use_vsock_video: bool = True,
+    cursor_park: str = "monitor",
+    log: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Launch a URL via Windows Shell (`cmd /c start "" <url>`) over RAIL to verify real default-browser handoff."""
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise BackendError("測試網址必須為 http:// 或 https://")
+    return launch_rail_app(
+        name,
+        r"C:\Windows\System32\cmd.exe",
+        f'/c start "" "{url}"',
+        gpu=gpu,
+        use_shm=use_shm,
+        use_vsock_video=use_vsock_video,
+        cursor_park=cursor_park,
+        log=log,
     )
 
 
