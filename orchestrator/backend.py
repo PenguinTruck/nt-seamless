@@ -1930,6 +1930,37 @@ Write-Output ("DISM_OK=" + $dismOk)
     return st
 
 
+def send_rail_ctl(name: str, line: str) -> bool:
+    """Send a control command (EMBED / EMBED_RESIZE / UNEMBED / EXEC) to an active nt-rail-client."""
+    bottles = {b.name: b for b in list_bottles()}
+    b = bottles.get(name)
+    if not b or b.state != "running":
+        return False
+    ip = b.ip or get_vm_ip(b.vm_name)
+    rdir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    cands: list[str] = []
+    if b.vsock_cid > 0:
+        cands.append(os.path.join(rdir, f"nt-rail-vsock-{b.vsock_cid}.sock"))
+    if ip:
+        cands.append(os.path.join(rdir, f"nt-rail-{ip}.sock"))
+    payload = (line.rstrip("\n") + "\n").encode("utf-8")
+    for ctl_sock in cands:
+        if not os.path.exists(ctl_sock):
+            continue
+        try:
+            sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sk.settimeout(1.5)
+            sk.connect(ctl_sock)
+            sk.sendall(payload)
+            resp = sk.recv(64).decode("utf-8", "ignore").strip()
+            sk.close()
+            if resp == "OK":
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def open_default_browser_settings(
     name: str,
     gpu: str = "nvidia",
