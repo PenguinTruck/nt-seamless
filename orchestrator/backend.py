@@ -62,6 +62,7 @@ NT_FS_HOST = _resolve_tool("NT_FS_HOST", "nt-fs/nt-fs/nt-fs-host", "storage/nt-f
 NT_FS_AGENT = _resolve_tool("NT_FS_AGENT", "nt-fs/nt-fs/nt-fs-agent.exe", "storage/nt-fs/nt-fs-agent.exe")
 NT_RAIL_CLIENT = _resolve_tool("NT_RAIL_CLIENT", "nt-rail/nt-rail-client", "linux-client/nt-rail-client", "nt-rail-client")
 NT_AUDIO_HOST = _resolve_tool("NT_AUDIO_HOST", "nt-audio/nt-audio-host", "audio/nt-audio-host", "nt-audio-host")
+NT_AUDIO_INSTALL_RT = _resolve_tool("NT_AUDIO_INSTALL_RT", "nt-audio/scripts/install-rt.sh", "audio/install-rt.sh")
 NT_VK_HOST = _resolve_tool("NT_VK_HOST", "penguin-vgpu/host/nt-vk-host", "gpu/nt-vk-host", "nt-vk-host")
 NT_BALLOON = _resolve_tool("NT_BALLOON", "nt-rail/src/nt_balloon.py", "linux-client/nt_balloon.py")
 NT_URL_OPEN_EXE = _resolve_tool("NT_URL_OPEN_EXE", "nt-shm-agent/nt-url-open.exe", "win-agent/nt-url-open.exe")
@@ -2300,6 +2301,56 @@ def reg_sync(b: BottleInfo, action: str, log: Optional[Callable[[str], None]] = 
 
 
 # ---- Low-latency IVSHMEM Audio Host management ----
+def get_audio_rt_status() -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": False, "can_rt": False, "tested_prio": 50, "rlimit_rtprio": 0, "memlock_unlimited": False}
+    if os.path.isfile(NT_AUDIO_HOST):
+        r = _run([NT_AUDIO_HOST, "--check-rt"], check=False, timeout=3)
+        if r.returncode == 0:
+            try:
+                j = json.loads(r.stdout)
+                if j.get("ok"):
+                    out.update(j)
+            except ValueError:
+                pass
+    return out
+
+
+def authorize_audio_rt(name: Optional[str] = None, log: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
+    """Explicitly request user authorization (pkexec / sudo) to enable SCHED_FIFO RT audio."""
+    if not os.path.isfile(NT_AUDIO_INSTALL_RT):
+        raise BackendError(f"找不到 RT 授權腳本: {NT_AUDIO_INSTALL_RT}")
+
+    user = os.environ.get("USER") or ""
+    pkexec = shutil.which("pkexec")
+    if pkexec:
+        if log:
+            log(f"透過 pkexec 請求授權啟用 SCHED_FIFO 即時音訊排程: {NT_AUDIO_INSTALL_RT}")
+        env = os.environ.copy()
+        env.setdefault("DISPLAY", ":0")
+        r = _run([pkexec, NT_AUDIO_INSTALL_RT, user, NT_AUDIO_HOST], check=False, timeout=180, env=env)
+        if r.returncode == 0:
+            if log and r.stdout.strip():
+                log(r.stdout.strip())
+            if name and _pgrep_pids(f"nt-audio-host.*--name {name}\\b"):
+                ensure_audio_host(name, restart=True, log=log)
+            st = get_audio_rt_status()
+            return {"ok": True, "method": "pkexec", **st}
+        err = (r.stderr or r.stdout or "").strip()
+        if r.returncode == 126 or "dismissed" in err.lower():
+            raise BackendError("已取消 RT 授權")
+        if log:
+            log(f"pkexec 無法完成授權 ({err or f'rc={r.returncode}'})，改開啟系統終端機執行 sudo ...")
+
+    q_script = "'" + NT_AUDIO_INSTALL_RT.replace("'", "'\\''") + "'"
+    q_user = "'" + user.replace("'", "'\\''") + "'"
+    q_bin = "'" + NT_AUDIO_HOST.replace("'", "'\\''") + "'"
+    cmd = f"sudo {q_script} {q_user} {q_bin}; rc=$?; echo ''; if [ $rc -eq 0 ]; then echo 'RT 授權完成！'; else echo \"失敗 (rc=$rc)\"; fi; read -rp '按 Enter 關閉視窗...' _"
+    term = _launch_in_terminal(cmd)
+    if log:
+        log(f"已開啟終端機 ({term}) 執行 RT 音訊授權腳本")
+    return {"ok": True, "method": "terminal", "terminal": term}
+
+
 def get_audio_status(b: BottleInfo) -> dict[str, Any]:
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
@@ -2311,6 +2362,9 @@ def get_audio_status(b: BottleInfo) -> dict[str, Any]:
         "initialized": False,
         "agent_alive": False,
         "host_alive": False,
+        "rt_enabled": False,
+        "rt_prio": 0,
+        "can_rt": True,
         "pref_backend": m.audio_backend,
         "pref_mic_mode": m.audio_mic_mode,
         "pref_latency_ms": m.audio_latency_ms,
@@ -2324,6 +2378,11 @@ def get_audio_status(b: BottleInfo) -> dict[str, Any]:
                     out.update(j)
             except ValueError:
                 pass
+    if not out.get("rt_enabled"):
+        rt = get_audio_rt_status()
+        if rt.get("ok"):
+            out["can_rt"] = bool(rt.get("can_rt"))
+            out["rlimit_rtprio"] = int(rt.get("rlimit_rtprio", 0))
     return out
 
 
