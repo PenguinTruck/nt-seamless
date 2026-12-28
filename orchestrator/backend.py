@@ -1487,6 +1487,25 @@ def shutdown_bottle(name: str, force: bool = False, log: Optional[Callable[[str]
         log(f"'{b.vm_name}' 已關機")
 
 
+def _probe_vsock_rdp(cid: int, port: int = 3389, timeout: float = 0.35) -> bool:
+    if cid <= 0 or not hasattr(socket, "AF_VSOCK"):
+        return False
+    sk = None
+    try:
+        sk = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        sk.settimeout(timeout)
+        sk.connect((cid, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        if sk is not None:
+            try:
+                sk.close()
+            except OSError:
+                pass
+
+
 # ---- Seamless RAIL + IVSHMEM + GPU App Launching & Guest Agent Deployment ----
 def launch_rail_app(
     name: str,
@@ -1514,13 +1533,18 @@ def launch_rail_app(
         ensure_balloon(b.vm_name, log=log)
 
     ip = b.ip or get_vm_ip(b.vm_name)
-    if not ip:
-        raise BackendError(f"尚無法取得 {b.vm_name} IP（Windows 網路可能還在初始化，請等幾秒重試）")
 
-    # Fast path: if an active nt-rail-client is already connected to this VM, launch via its
+    # Fast path: if an active nt-rail-client is already connected (VSOCK or TCP), launch via its
     # live RAIL channel (zero RDP disconnect, zero screen flash, zero Vulkan swapchain tear-down!)
-    ctl_sock = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"nt-rail-{ip}.sock")
-    if os.path.exists(ctl_sock):
+    rdir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    ctl_candidates = []
+    if b.vsock_cid > 0:
+        ctl_candidates.append(os.path.join(rdir, f"nt-rail-vsock-{b.vsock_cid}.sock"))
+    if ip:
+        ctl_candidates.append(os.path.join(rdir, f"nt-rail-{ip}.sock"))
+    for ctl_sock in ctl_candidates:
+        if not os.path.exists(ctl_sock):
+            continue
         try:
             sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sk.settimeout(1.5)
@@ -1536,7 +1560,15 @@ def launch_rail_app(
         except OSError:
             pass
 
-    args = [NT_RAIL_CLIENT, "--host", ip, "--user", user, "--pass", password, "--app", app_exe]
+    use_vsock_rdp = (b.vsock_cid > 0 and _probe_vsock_rdp(b.vsock_cid))
+    if use_vsock_rdp:
+        args = [NT_RAIL_CLIENT, "--vsock-cid", str(b.vsock_cid), "--user", user, "--pass", password, "--app", app_exe]
+        transport_desc = f"AF_VSOCK cid={b.vsock_cid}"
+    else:
+        if not ip:
+            raise BackendError(f"尚無法取得 {b.vm_name} IP 且 AF_VSOCK 3389 未就緒（請等幾秒重試或部署 nt-vsock-rdp.exe）")
+        args = [NT_RAIL_CLIENT, "--host", ip, "--user", user, "--pass", password, "--app", app_exe]
+        transport_desc = ip
     if app_args.strip():
         args += ["--cmd", app_args.strip()]
 
@@ -1582,7 +1614,7 @@ def launch_rail_app(
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     log_path = RUN_DIR / f"rail-{name}.log"
     if log:
-        log(f"無縫投射 RAIL: {app_exe} {app_args} @ {ip} ({shm_desc}, GPU={gpu})")
+        log(f"無縫投射 RAIL: {app_exe} {app_args} @ {transport_desc} ({shm_desc}, GPU={gpu})")
 
     # Wrap with retry-on-12 (stale rdpinit session) just like rail.sh
     wrapper = (
