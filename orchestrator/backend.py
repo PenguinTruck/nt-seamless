@@ -1773,6 +1773,44 @@ def get_default_browser_status(name: str) -> dict[str, Any]:
             "https_progid": "",
             "is_default": False,
         }
+    # Fast native C path (~50 ms, zero PowerShell startup overhead!) when nt-url-open.exe is already deployed
+    try:
+        ret = _qga_cmd(
+            b.vm_name,
+            {
+                "execute": "guest-exec",
+                "arguments": {
+                    "path": r"C:\nt-seamless\nt-url-open.exe",
+                    "arg": ["--status"],
+                    "capture-output": True,
+                },
+            },
+            timeout=5.0,
+        )
+        pid = ret["pid"]
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 5.0:
+            st = _qga_cmd(b.vm_name, {"execute": "guest-exec-status", "arguments": {"pid": pid}}, timeout=5.0)
+            if st.get("exited"):
+                raw = base64.b64decode(st.get("out-data", "")).decode("utf-8", "replace").strip()
+                if st.get("exitcode") == 0 and raw.startswith("{"):
+                    data = json.loads(raw.splitlines()[-1])
+                    http_id = str(data.get("http_progid") or "")
+                    https_id = str(data.get("https_progid") or "")
+                    reg = bool(data.get("registered"))
+                    exe_ok = bool(data.get("exe_present"))
+                    return {
+                        "vm_running": True,
+                        "registered": reg,
+                        "exe_present": exe_ok,
+                        "http_progid": http_id,
+                        "https_progid": https_id,
+                        "is_default": reg and exe_ok and http_id.lower() == "ntseamlessurl" and https_id.lower() == "ntseamlessurl",
+                    }
+                break
+            time.sleep(0.04)
+    except Exception:
+        pass
     ps = r"""
 $reg = $false
 try {
@@ -1969,8 +2007,10 @@ def open_default_browser_settings(
     cursor_park: str = "monitor",
     log: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
-    """Para-Automated wizard step: ensure registered, then deep-link directly to NTSeamlessBrowser Default Apps page via RAIL."""
-    st = ensure_url_open_registered(name, import_dism_default=True, log=log)
+    """Para-Automated wizard step: fast-check status (only register+DISM if missing), then deep-link to NTSeamlessBrowser via RAIL."""
+    st = get_default_browser_status(name)
+    if not (st.get("registered") and st.get("exe_present")):
+        st = ensure_url_open_registered(name, import_dism_default=True, log=log)
     if st.get("is_default"):
         if log:
             log("NTSeamlessBrowser 已是預設瀏覽器，無需開啟設定視窗。")
