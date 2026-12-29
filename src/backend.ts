@@ -1352,8 +1352,46 @@ function findPciBridgeBus(vmName: string): string | null {
   return m2 ? `pci.${m2[1]}` : null;
 }
 
+function listAudioSinks(): { default_sink: string; sinks: Array<{ name: string; label: string; is_default: boolean }> } {
+  const sinks: Array<{ name: string; label: string; is_default: boolean }> = [];
+  let defaultSink = "";
+  const dr = runSync(["pactl", "get-default-sink"], { check: false, timeoutMs: 2000 });
+  if (dr.returncode === 0) defaultSink = dr.stdout.trim();
+
+  const lr = runSync(["pactl", "list", "sinks"], { check: false, timeoutMs: 2500 });
+  if (lr.returncode === 0) {
+    let curName = "";
+    let curDesc = "";
+    const flush = () => {
+      if (!curName) return;
+      const isDef = curName === defaultSink;
+      const nice = curDesc || curName;
+      sinks.push({
+        name: curName,
+        label: isDef ? `${nice} (${curName}・目前預設)` : `${nice} (${curName})`,
+        is_default: isDef,
+      });
+      curName = "";
+      curDesc = "";
+    };
+    for (const ln of lr.stdout.split(/\r?\n/)) {
+      if (/^Sink #\d+/.test(ln)) {
+        flush();
+      } else {
+        const mn = ln.match(/^\s*Name:\s*(.+)$/);
+        if (mn) curName = mn[1].trim();
+        const md = ln.match(/^\s*Description:\s*(.+)$/);
+        if (md) curDesc = md[1].trim();
+      }
+    }
+    flush();
+  }
+  return { default_sink: defaultSink, sinks };
+}
+
 export function getAudioStatus(b: BottleInfo): Record<string, unknown> {
   const m = loadOrInitManifest(b.name, { image: b.image, backing: b.backing });
+  const sinkInfo = listAudioSinks();
   const out: Record<string, unknown> = {
     ok: true,
     mode: m.audio_engine || "ivshmem",
@@ -1366,6 +1404,10 @@ export function getAudioStatus(b: BottleInfo): Record<string, unknown> {
     hda_available: isFile(NT_HDA_HOST),
     pref_engine: m.audio_engine || "ivshmem",
     pref_hda_slots: m.audio_hda_slots || 1,
+    pref_hda_backend: m.audio_hda_backend || "pulse",
+    pref_hda_target: m.audio_hda_target || "auto",
+    default_sink: sinkInfo.default_sink,
+    sinks: sinkInfo.sinks,
     pref_backend: m.audio_backend,
     pref_mic_mode: m.audio_mic_mode,
     pref_latency_ms: m.audio_latency_ms,
@@ -1406,6 +1448,31 @@ export function getAudioStatus(b: BottleInfo): Record<string, unknown> {
   return out;
 }
 
+function listNthdaIds(vmName: string): string[] {
+  const r = runSync([...VIRSH, "qemu-monitor-command", "--hmp", vmName, "info pci"], {
+    check: false,
+    timeoutMs: 5000,
+  });
+  if (r.returncode !== 0) return [];
+  const ids: string[] = [];
+  for (const m of r.stdout.matchAll(/id "(nthda\d+)"/g)) {
+    ids.push(m[1]);
+  }
+  return ids;
+}
+
+function pickFreeNthdaSlot(vmName: string): { id: string; addr: string } {
+  const used = new Set(listNthdaIds(vmName));
+  // Use SHPC slots 0x2..0x1f (never 0x0, which is non-SHPC, and 0x1 is shmem0)
+  for (let i = 1; i <= 28; i++) {
+    const id = `nthda${i}`;
+    if (!used.has(id)) {
+      return { id, addr: `0x${(i + 1).toString(16)}` };
+    }
+  }
+  return { id: "nthda1", addr: "0x2" };
+}
+
 export async function stopAudioHost(name: string, log?: LogFn): Promise<void> {
   const pids = pgrepPids(`nt-audio-host.*--name ${name}\\b`);
   if (pids.length > 0) {
@@ -1416,22 +1483,17 @@ export async function stopAudioHost(name: string, log?: LogFn): Promise<void> {
 
   const hpids = hdaPidsFor(name);
   const vmName = `nt-${name}`;
-  const hasPciDev = (): boolean => {
-    const r = runSync([...VIRSH, "qemu-monitor-command", "--hmp", vmName, "info pci"], {
-      check: false,
-      timeoutMs: 5000,
-    });
-    return r.returncode === 0 && r.stdout.includes('id "nthda0"');
-  };
-  if (hpids.length > 0 || hasPciDev()) {
-    log?.(`熱拔除虛擬 Intel HDA 音效卡 (${vmName}, pid=${hpids.join(",") || "pci"}) ...`);
-    runSync(
-      [...VIRSH, "qemu-monitor-command", vmName, '{"execute":"device_del","arguments":{"id":"nthda0"}}'],
-      { check: false, timeoutMs: 8000 },
-    );
-    // Poll QEMU PCI bus until Windows finishes SHPC ejection & device_del completes
+  const pciIds = listNthdaIds(vmName);
+  if (hpids.length > 0 || pciIds.length > 0) {
+    log?.(`熱拔除虛擬 Intel HDA 音效卡 (${vmName}, pid=${hpids.join(",") || "pci"}, ids=${pciIds.join(",") || "nthda1"}) ...`);
+    for (const id of pciIds) {
+      runSync(
+        [...VIRSH, "qemu-monitor-command", vmName, JSON.stringify({ execute: "device_del", arguments: { id } })],
+        { check: false, timeoutMs: 8000 },
+      );
+    }
     const deadline = Date.now() + 6000;
-    while (Date.now() < deadline && (hdaPidsFor(name).length > 0 || hasPciDev())) {
+    while (Date.now() < deadline && (hdaPidsFor(name).length > 0 || listNthdaIds(vmName).some((id) => id !== "nthda0"))) {
       await Bun.sleep(200);
     }
     const rem = hdaPidsFor(name);
@@ -1439,8 +1501,7 @@ export async function stopAudioHost(name: string, log?: LogFn): Promise<void> {
       killPids(rem);
       await Bun.sleep(200);
     }
-    // Give Windows SHPC slot power-off LED a 1s settle pause before any re-attach
-    await Bun.sleep(1000);
+    await Bun.sleep(800);
   }
   const sf = hdaStatusFileFor(name);
   if (existsSync(sf)) {
@@ -1457,6 +1518,8 @@ export async function ensureAudioHost(
   opts: {
     engine?: string;
     hda_slots?: number;
+    hda_backend?: string;
+    hda_target?: string;
     backend?: string;
     mic_mode?: string;
     latency_ms?: number;
@@ -1475,6 +1538,12 @@ export async function ensureAudioHost(
     const sl = Math.max(1, Math.min(15, Math.floor(Number(opts.hda_slots) || 1)));
     m.audio_hda_slots = sl;
   }
+  if (opts.hda_backend !== undefined && (opts.hda_backend === "pulse" || opts.hda_backend === "jack")) {
+    m.audio_hda_backend = opts.hda_backend;
+  }
+  if (opts.hda_target !== undefined && opts.hda_target.trim()) {
+    m.audio_hda_target = opts.hda_target.trim();
+  }
   if (opts.backend !== undefined) m.audio_backend = opts.backend;
   if (opts.mic_mode !== undefined) m.audio_mic_mode = opts.mic_mode;
   if (opts.latency_ms !== undefined) m.audio_latency_ms = Number(opts.latency_ms);
@@ -1488,12 +1557,20 @@ export async function ensureAudioHost(
     if (!isFile(NT_HDA_HOST)) {
       throw new BackendError(`找不到 ${NT_HDA_HOST}，請先執行 make nt-hda-host`);
     }
+    const wantBk = m.audio_hda_backend || "pulse";
+    const wantTarget = m.audio_hda_target || "auto";
     const existingHda = hdaPidsFor(name);
     if (existingHda.length > 0) {
       const curSt = getAudioStatus(b);
       const sameSlots = Number(curSt.slots ?? 0) === (m.audio_hda_slots || 1);
-      if (Boolean(curSt.agent_alive) && sameSlots) {
-        opts.log?.(`nt-hda 虛擬音效卡已在線且就緒 (${name}, slots=${m.audio_hda_slots})，無需重複熱拔插`);
+      const sameBk = String(curSt.hda_backend ?? "") === wantBk;
+      const curTarget = String(curSt.target_sink ?? "");
+      const sameTarget =
+        wantTarget === "auto"
+          ? (curTarget === String(curSt.default_sink ?? "") || curTarget === "auto" || curTarget === "default")
+          : curTarget === wantTarget;
+      if (Boolean(curSt.agent_alive) && sameSlots && sameBk && sameTarget) {
+        opts.log?.(`nt-hda 虛擬音效卡已在線且設定一致 (${name}, ${wantBk}, target=${curTarget}, slots=${m.audio_hda_slots})，無需重複熱拔插`);
         return curSt;
       }
       if (!opts.restart) {
@@ -1513,20 +1590,23 @@ export async function ensureAudioHost(
     mkdirSync(RUN_DIR, { recursive: true });
     const logPath = join(RUN_DIR, `hda-${name}.log`);
     const statusFile = hdaStatusFileFor(name);
+    const slot = pickFreeNthdaSlot(b.vm_name);
     const pwJack = Bun.which("pw-jack");
     const cmd: string[] = [];
-    if (pwJack) cmd.push(pwJack);
+    if (wantBk === "jack" && pwJack) cmd.push(pwJack);
     cmd.push(
       NT_HDA_HOST,
       "--virsh", b.vm_name,
       "--bus", bridgeBus,
-      "--id", "nthda0",
+      "--addr", slot.addr,
+      "--id", slot.id,
       "--slots", String(m.audio_hda_slots || 1),
-      "--backend", "jack",
+      "--backend", wantBk,
+      "--target", wantTarget,
       "--name", `nt-hda-${name}`,
       "--status-file", statusFile,
     );
-    opts.log?.(`熱插拔 nt-hda v2 原生 Intel HDA (${bridgeBus}, slots=${m.audio_hda_slots}, Word-Clock 0 重採樣) ...`);
+    opts.log?.(`熱插拔 nt-hda v2 (${wantBk}, target=${wantTarget}, bus=${bridgeBus}@${slot.addr}, id=${slot.id}, slots=${m.audio_hda_slots}) ...`);
     spawnDetached(cmd, { logPath });
 
     // Wait up to 4s for nt-hda-host to lock PipeWire-JACK and Windows hdaudio.sys to enumerate

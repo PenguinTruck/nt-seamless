@@ -63,6 +63,8 @@ export interface BottleManifest {
   windows_user: string;
   audio_engine: string; // "hda" | "ivshmem"
   audio_hda_slots: number; // 1..15 (1 = single stereo, 15 = 14+1 dynamic pool)
+  audio_hda_backend: string; // "pulse" | "jack"
+  audio_hda_target: string; // "auto" | "physical" | "<sink_name>"
   audio_backend: string; // "auto" | "jack" | "pipewire" | "pulse" | "alsa"
   audio_mic_mode: string; // "auto" | "shm-vcable" | "rdp-audin" | "off"
   audio_latency_ms: number; // 0 = minimum automatic
@@ -85,6 +87,8 @@ const KNOWN_FIELDS = new Set<keyof BottleManifest>([
   "windows_user",
   "audio_engine",
   "audio_hda_slots",
+  "audio_hda_backend",
+  "audio_hda_target",
   "audio_backend",
   "audio_mic_mode",
   "audio_latency_ms",
@@ -112,6 +116,8 @@ function makeDefaultManifest(name: string, image = "", backing = ""): BottleMani
     windows_user: "dev",
     audio_engine: "ivshmem",
     audio_hda_slots: 1,
+    audio_hda_backend: "pulse",
+    audio_hda_target: "auto",
     audio_backend: "auto",
     audio_mic_mode: "auto",
     audio_latency_ms: 0,
