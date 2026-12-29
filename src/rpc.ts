@@ -157,6 +157,8 @@ async function dispatch(
 
     case "ensure_audio_host":
       return bk.ensureAudioHost(s("name"), {
+        engine: params.engine != null ? s("engine") : undefined,
+        hda_slots: params.hda_slots != null ? n("hda_slots", 1) : undefined,
         backend: params.backend != null ? s("backend") : undefined,
         mic_mode: params.mic_mode != null ? s("mic_mode") : undefined,
         latency_ms: params.latency_ms != null ? n("latency_ms", 0) : undefined,

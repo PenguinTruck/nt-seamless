@@ -79,6 +79,7 @@ export const NT_FS_HOST = resolveTool("NT_FS_HOST", "nt-fs/nt-fs/nt-fs-host", "s
 export const NT_FS_AGENT = resolveTool("NT_FS_AGENT", "nt-fs/nt-fs/nt-fs-agent.exe", "storage/nt-fs/nt-fs-agent.exe");
 export const NT_RAIL_CLIENT = resolveTool("NT_RAIL_CLIENT", "nt-rail/nt-rail-client", "linux-client/nt-rail-client", "nt-rail-client");
 export const NT_AUDIO_HOST = resolveTool("NT_AUDIO_HOST", "nt-audio/nt-audio-host", "audio/nt-audio-host", "nt-audio-host");
+export const NT_HDA_HOST = resolveTool("NT_HDA_HOST", "nt-audio/nt-hda-host", "audio/nt-hda-host", "nt-hda-host");
 export const NT_AUDIO_INSTALL_RT = resolveTool("NT_AUDIO_INSTALL_RT", "nt-audio/scripts/install-rt.sh", "audio/install-rt.sh");
 export const NT_VK_HOST = resolveTool("NT_VK_HOST", "penguin-vgpu/host/nt-vk-host", "gpu/nt-vk-host", "nt-vk-host");
 export const NT_BALLOON = resolveTool("NT_BALLOON", "nt-rail/src/nt_balloon.py", "linux-client/nt_balloon.py");
@@ -1334,26 +1335,62 @@ export function getAudioRtStatus(): Record<string, unknown> {
   return out;
 }
 
+function hdaStatusFileFor(name: string): string {
+  return join(RUN_DIR, `hda-${name}.json`);
+}
+
+function hdaPidsFor(name: string): number[] {
+  return pgrepPids(`nt-hda-host.*--name nt-hda-${name}\\b`);
+}
+
+function findPciBridgeBus(vmName: string): string | null {
+  const r = runSync([...VIRSH, "dumpxml", vmName], { check: false, timeoutMs: 10000 });
+  if (r.returncode !== 0) return null;
+  const m = r.stdout.match(/<controller\s+type=['"]pci['"][^>]*index=['"](\d+)['"][^>]*model=['"]pcie-to-pci-bridge['"]/);
+  if (m) return `pci.${m[1]}`;
+  const m2 = r.stdout.match(/<controller\s+type=['"]pci['"][^>]*model=['"]pcie-to-pci-bridge['"][^>]*index=['"](\d+)['"]/);
+  return m2 ? `pci.${m2[1]}` : null;
+}
+
 export function getAudioStatus(b: BottleInfo): Record<string, unknown> {
   const m = loadOrInitManifest(b.name, { image: b.image, backing: b.backing });
   const out: Record<string, unknown> = {
     ok: true,
+    mode: m.audio_engine || "ivshmem",
     initialized: false,
     agent_alive: false,
     host_alive: false,
     rt_enabled: false,
     rt_prio: 0,
     can_rt: true,
+    hda_available: isFile(NT_HDA_HOST),
+    pref_engine: m.audio_engine || "ivshmem",
+    pref_hda_slots: m.audio_hda_slots || 1,
     pref_backend: m.audio_backend,
     pref_mic_mode: m.audio_mic_mode,
     pref_latency_ms: m.audio_latency_ms,
   };
-  if (b.shmem_path && existsSync(b.shmem_path) && isFile(NT_AUDIO_HOST)) {
+
+  // Prefer live nt-hda-host telemetry if running
+  const hdaPids = hdaPidsFor(b.name);
+  if (hdaPids.length > 0) {
+    out.mode = "hda";
+    out.host_alive = true;
+    const sf = hdaStatusFileFor(b.name);
+    if (isFile(sf)) {
+      try {
+        const j = JSON.parse(readFileSync(sf, "utf8")) as Record<string, unknown>;
+        if (j.ok) Object.assign(out, j, { mode: "hda", host_alive: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  } else if (b.shmem_path && existsSync(b.shmem_path) && isFile(NT_AUDIO_HOST)) {
     const r = runSync([NT_AUDIO_HOST, "--status", b.shmem_path], { check: false, timeoutMs: 3000 });
     if (r.returncode === 0) {
       try {
         const j = JSON.parse(r.stdout) as Record<string, unknown>;
-        if (j.ok) Object.assign(out, j);
+        if (j.ok) Object.assign(out, j, { mode: "ivshmem" });
       } catch {
         /* ignore */
       }
@@ -1372,15 +1409,44 @@ export function getAudioStatus(b: BottleInfo): Record<string, unknown> {
 export async function stopAudioHost(name: string, log?: LogFn): Promise<void> {
   const pids = pgrepPids(`nt-audio-host.*--name ${name}\\b`);
   if (pids.length > 0) {
-    log?.(`停止低延遲音訊服務 (${name}, pid=${pids.join(",")})`);
+    log?.(`停止低延遲音訊服務 (IVSHMEM ${name}, pid=${pids.join(",")})`);
     killPids(pids);
     await Bun.sleep(150);
+  }
+
+  const hpids = hdaPidsFor(name);
+  const vmName = `nt-${name}`;
+  if (hpids.length > 0) {
+    log?.(`熱拔除虛擬 Intel HDA 音效卡 (${vmName}, pid=${hpids.join(",")}) ...`);
+    runSync(
+      [...VIRSH, "qemu-monitor-command", vmName, '{"execute":"device_del","arguments":{"id":"nthda0"}}'],
+      { check: false, timeoutMs: 8000 },
+    );
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && hdaPidsFor(name).length > 0) {
+      await Bun.sleep(150);
+    }
+    const rem = hdaPidsFor(name);
+    if (rem.length > 0) {
+      killPids(rem);
+      await Bun.sleep(200);
+    }
+  }
+  const sf = hdaStatusFileFor(name);
+  if (existsSync(sf)) {
+    try {
+      unlinkSync(sf);
+    } catch {
+      /* ignore */
+    }
   }
 }
 
 export async function ensureAudioHost(
   name: string,
   opts: {
+    engine?: string;
+    hda_slots?: number;
     backend?: string;
     mic_mode?: string;
     latency_ms?: number;
@@ -1390,15 +1456,89 @@ export async function ensureAudioHost(
 ): Promise<Record<string, unknown>> {
   const b = listBottles().find((x) => x.name === name);
   if (!b) throw new BackendError(`找不到 Bottle: ${name}`);
-  if (!isFile(NT_AUDIO_HOST)) throw new BackendError(`找不到 ${NT_AUDIO_HOST}，請先執行 make audio/nt-audio-host`);
-  if (!b.shmem_path || !existsSync(b.shmem_path)) {
-    throw new BackendError(`找不到 IVSHMEM 共享記憶體 (${b.shmem_path || "未啟用"})，請先開機`);
-  }
+
   const m = loadOrInitManifest(b.name, { image: b.image, backing: b.backing });
+  if (opts.engine !== undefined && (opts.engine === "hda" || opts.engine === "ivshmem")) {
+    m.audio_engine = opts.engine;
+  }
+  if (opts.hda_slots !== undefined) {
+    const sl = Math.max(1, Math.min(15, Math.floor(Number(opts.hda_slots) || 1)));
+    m.audio_hda_slots = sl;
+  }
   if (opts.backend !== undefined) m.audio_backend = opts.backend;
   if (opts.mic_mode !== undefined) m.audio_mic_mode = opts.mic_mode;
   if (opts.latency_ms !== undefined) m.audio_latency_ms = Number(opts.latency_ms);
   saveManifest(m);
+
+  // ---- Engine: nt-hda v2 (Out-of-process Word-Clock Intel HDA over QEMU x-pci-proxy-dev) ----
+  if (m.audio_engine === "hda") {
+    if (b.state !== "running") {
+      throw new BackendError(`'${b.vm_name}' 尚未開機，請先開機後再熱插拔 nt-hda 虛擬音效卡`);
+    }
+    if (!isFile(NT_HDA_HOST)) {
+      throw new BackendError(`找不到 ${NT_HDA_HOST}，請先執行 make nt-hda-host`);
+    }
+    const existingHda = hdaPidsFor(name);
+    if (existingHda.length > 0 && !opts.restart) {
+      opts.log?.(`nt-hda 虛擬音效卡運作中 (${name}, slots=${m.audio_hda_slots})`);
+      return getAudioStatus(b);
+    }
+    // Stop v1 IVSHMEM host and any previous nt-hda instance cleanly
+    await stopAudioHost(name, opts.log);
+
+    const bridgeBus = findPciBridgeBus(b.vm_name);
+    if (!bridgeBus) {
+      throw new BackendError(
+        `${b.vm_name} 缺少 pcie-to-pci-bridge 匯流排，無法熱插拔 nt-hda（請確認已啟用 IVSHMEM 或加入 pcie-to-pci-bridge）`,
+      );
+    }
+    mkdirSync(RUN_DIR, { recursive: true });
+    const logPath = join(RUN_DIR, `hda-${name}.log`);
+    const statusFile = hdaStatusFileFor(name);
+    const pwJack = Bun.which("pw-jack");
+    const cmd: string[] = [];
+    if (pwJack) cmd.push(pwJack);
+    cmd.push(
+      NT_HDA_HOST,
+      "--virsh", b.vm_name,
+      "--bus", bridgeBus,
+      "--id", "nthda0",
+      "--slots", String(m.audio_hda_slots || 1),
+      "--backend", "jack",
+      "--name", `nt-hda-${name}`,
+      "--status-file", statusFile,
+    );
+    opts.log?.(`熱插拔 nt-hda v2 原生 Intel HDA (${bridgeBus}, slots=${m.audio_hda_slots}, Word-Clock 0 重採樣) ...`);
+    spawnDetached(cmd, { logPath });
+
+    // Wait up to 3s for nt-hda-host to lock PipeWire-JACK and publish status
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      await Bun.sleep(250);
+      if (isFile(statusFile)) break;
+    }
+    if (hdaPidsFor(name).length === 0) {
+      let detail = "";
+      try {
+        detail = readFileSync(logPath, "utf8").trim().split("\n").slice(-4).join(" | ");
+      } catch {
+        /* ignore */
+      }
+      throw new BackendError(`nt-hda-host 啟動失敗${detail ? `: ${detail}` : ""}`);
+    }
+    return getAudioStatus(b);
+  }
+
+  // ---- Engine: nt-audio v1 (IVSHMEM WASAPI Ring Buffer) ----
+  if (!isFile(NT_AUDIO_HOST)) throw new BackendError(`找不到 ${NT_AUDIO_HOST}，請先執行 make audio/nt-audio-host`);
+  if (!b.shmem_path || !existsSync(b.shmem_path)) {
+    throw new BackendError(`找不到 IVSHMEM 共享記憶體 (${b.shmem_path || "未啟用"})，請先開機`);
+  }
+
+  // If switching away from nt-hda, hot-unplug it first
+  if (hdaPidsFor(name).length > 0) {
+    await stopAudioHost(name, opts.log);
+  }
 
   const pids = pgrepPids(`nt-audio-host.*--name ${name}\\b`);
   if (pids.length > 0 && !opts.restart) {
