@@ -2602,6 +2602,18 @@ function syncMachineSliceWeight(target: number, log?: LogFn): { ok: boolean; wei
   return { ok: false, weight: after };
 }
 
+function probeCanTuneMachineSlice(): boolean {
+  const cur = readCgroupWeight("machine.slice");
+  if (cur === null) return false;
+  const sysctl = Bun.which("systemctl");
+  if (!sysctl) return false;
+  const r = runSync(
+    [sysctl, "set-property", "--no-ask-password", "--runtime", "machine.slice", `CPUWeight=${cur}`],
+    { check: false, timeoutMs: 3000 },
+  );
+  return r.returncode === 0;
+}
+
 export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
   const topo = getHostCpuTopology();
   let cpuShares = topo.default_shares;
@@ -2633,6 +2645,7 @@ export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
 
   const sliceWeight = topo.cgroup_v2 ? readCgroupWeight("machine.slice") : null;
   const userSliceWeight = topo.cgroup_v2 ? readCgroupWeight("user.slice") : null;
+  const canTuneSlice = topo.cgroup_v2 ? probeCanTuneMachineSlice() : true;
   const sliceSynced =
     !topo.cgroup_v2 ||
     sliceWeight === null ||
@@ -2645,6 +2658,7 @@ export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
     cgroup_v2: topo.cgroup_v2,
     slice_weight: sliceWeight,
     user_slice_weight: userSliceWeight,
+    can_tune_slice: canTuneSlice,
     slice_synced: sliceSynced,
     pin_mode: pinMode,
     is_hybrid: topo.is_hybrid,
