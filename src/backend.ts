@@ -1612,8 +1612,19 @@ export async function shutdownBottle(
     runSync([...VIRSH, "destroy", b.vm_name], { timeoutMs: 30000 });
   } else {
     opts.log?.(`傳送正常關機訊號給 ${b.vm_name} ...`);
-    runSync([...VIRSH, "shutdown", b.vm_name], { timeoutMs: 30000 });
-    const deadline = Date.now() + 45000;
+    runSync([...VIRSH, "shutdown", b.vm_name, "--mode", "acpi"], { check: false, timeoutMs: 10000 });
+    if (qgaPing(b.vm_name)) {
+      try {
+        qgaExecRaw(
+          b.vm_name,
+          { execute: "guest-exec", arguments: { path: "shutdown.exe", arg: ["/s", "/t", "0"] } },
+          5000,
+        );
+      } catch {
+        /* ignore; ACPI signal already sent */
+      }
+    }
+    const deadline = Date.now() + 60000;
     let off = false;
     while (Date.now() < deadline) {
       const di = virshDominfo(b.vm_name);
@@ -1624,7 +1635,7 @@ export async function shutdownBottle(
       await Bun.sleep(1000);
     }
     if (!off) {
-      opts.log?.("等待關機超過 45 秒，Windows 可能仍在關機中");
+      opts.log?.("等待關機超過 60 秒，Windows 可能仍在關機中");
       return;
     }
   }
