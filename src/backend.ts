@@ -486,18 +486,24 @@ export function getHostDaemonsStatus(): Record<string, unknown> {
       ["/usr/libexec/lsw-ntfs-mount", join(MOUNT_DIR, "lsw-ntfs-mount")],
       ["/etc/systemd/system/lsw-ntfs-mount@.service", join(MOUNT_DIR, "lsw-ntfs-mount@.service")],
       ["/etc/polkit-1/rules.d/50-lsw-ntfs-mount.rules", join(MOUNT_DIR, "50-lsw-ntfs-mount.rules")],
+      ["/etc/udev/rules.d/90-lsw-nbd-hide.rules", join(MOUNT_DIR, "90-lsw-nbd-hide.rules")],
       ["/etc/libvirt/hooks/qemu.d/nt-ivshmem-perms", join(MOUNT_DIR, "nt-ivshmem-hook")],
     ];
     for (const [instP, repoP] of pairs) {
-      if (isFile(repoP)) {
-        try {
-          if (!isFile(instP) || !readFileSync(instP).equals(readFileSync(repoP))) {
-            helperOutdated = true;
-            break;
-          }
-        } catch {
-          /* root-only file */
+      if (!isFile(repoP)) continue;
+      try {
+        const st = statSync(instP);
+        if (!st.isFile() || !readFileSync(instP).equals(readFileSync(repoP))) {
+          helperOutdated = true;
+          break;
         }
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          helperOutdated = true;
+          break;
+        }
+        /* EACCES / EPERM: root-only directory (e.g. /etc/polkit-1/rules.d), skip */
       }
     }
   }
