@@ -1431,6 +1431,8 @@ export async function stopAudioHost(name: string, log?: LogFn): Promise<void> {
       killPids(rem);
       await Bun.sleep(200);
     }
+    // Give Windows SHPC a brief settle pause before any immediate re-attach
+    await Bun.sleep(600);
   }
   const sf = hdaStatusFileFor(name);
   if (existsSync(sf)) {
