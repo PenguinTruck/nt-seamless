@@ -1416,23 +1416,31 @@ export async function stopAudioHost(name: string, log?: LogFn): Promise<void> {
 
   const hpids = hdaPidsFor(name);
   const vmName = `nt-${name}`;
-  if (hpids.length > 0) {
-    log?.(`熱拔除虛擬 Intel HDA 音效卡 (${vmName}, pid=${hpids.join(",")}) ...`);
+  const hasPciDev = (): boolean => {
+    const r = runSync([...VIRSH, "qemu-monitor-command", "--hmp", vmName, "info pci"], {
+      check: false,
+      timeoutMs: 5000,
+    });
+    return r.returncode === 0 && r.stdout.includes('id "nthda0"');
+  };
+  if (hpids.length > 0 || hasPciDev()) {
+    log?.(`熱拔除虛擬 Intel HDA 音效卡 (${vmName}, pid=${hpids.join(",") || "pci"}) ...`);
     runSync(
       [...VIRSH, "qemu-monitor-command", vmName, '{"execute":"device_del","arguments":{"id":"nthda0"}}'],
       { check: false, timeoutMs: 8000 },
     );
-    const deadline = Date.now() + 2500;
-    while (Date.now() < deadline && hdaPidsFor(name).length > 0) {
-      await Bun.sleep(150);
+    // Poll QEMU PCI bus until Windows finishes SHPC ejection & device_del completes
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline && (hdaPidsFor(name).length > 0 || hasPciDev())) {
+      await Bun.sleep(200);
     }
     const rem = hdaPidsFor(name);
     if (rem.length > 0) {
       killPids(rem);
       await Bun.sleep(200);
     }
-    // Give Windows SHPC a brief settle pause before any immediate re-attach
-    await Bun.sleep(600);
+    // Give Windows SHPC slot power-off LED a 1s settle pause before any re-attach
+    await Bun.sleep(1000);
   }
   const sf = hdaStatusFileFor(name);
   if (existsSync(sf)) {
@@ -1481,9 +1489,17 @@ export async function ensureAudioHost(
       throw new BackendError(`找不到 ${NT_HDA_HOST}，請先執行 make nt-hda-host`);
     }
     const existingHda = hdaPidsFor(name);
-    if (existingHda.length > 0 && !opts.restart) {
-      opts.log?.(`nt-hda 虛擬音效卡運作中 (${name}, slots=${m.audio_hda_slots})`);
-      return getAudioStatus(b);
+    if (existingHda.length > 0) {
+      const curSt = getAudioStatus(b);
+      const sameSlots = Number(curSt.slots ?? 0) === (m.audio_hda_slots || 1);
+      if (Boolean(curSt.agent_alive) && sameSlots) {
+        opts.log?.(`nt-hda 虛擬音效卡已在線且就緒 (${name}, slots=${m.audio_hda_slots})，無需重複熱拔插`);
+        return curSt;
+      }
+      if (!opts.restart) {
+        opts.log?.(`nt-hda 虛擬音效卡運作中 (${name}, slots=${m.audio_hda_slots})`);
+        return curSt;
+      }
     }
     // Stop v1 IVSHMEM host and any previous nt-hda instance cleanly
     await stopAudioHost(name, opts.log);
@@ -1513,11 +1529,18 @@ export async function ensureAudioHost(
     opts.log?.(`熱插拔 nt-hda v2 原生 Intel HDA (${bridgeBus}, slots=${m.audio_hda_slots}, Word-Clock 0 重採樣) ...`);
     spawnDetached(cmd, { logPath });
 
-    // Wait up to 3s for nt-hda-host to lock PipeWire-JACK and publish status
-    const deadline = Date.now() + 3000;
+    // Wait up to 4s for nt-hda-host to lock PipeWire-JACK and Windows hdaudio.sys to enumerate
+    const deadline = Date.now() + 4000;
     while (Date.now() < deadline) {
       await Bun.sleep(250);
-      if (isFile(statusFile)) break;
+      if (isFile(statusFile)) {
+        try {
+          const j = JSON.parse(readFileSync(statusFile, "utf8")) as Record<string, unknown>;
+          if (j.agent_alive) break;
+        } catch {
+          /* keep waiting */
+        }
+      }
     }
     if (hdaPidsFor(name).length === 0) {
       let detail = "";
