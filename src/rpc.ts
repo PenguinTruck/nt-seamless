@@ -30,6 +30,7 @@ async function dispatch(
       const host = bk.getHostDaemonsStatus();
       const audio_by_bottle: Record<string, unknown> = {};
       const queue_by_bottle: Record<string, unknown> = {};
+      const cpu_tune_by_bottle: Record<string, unknown> = {};
       const showAll = b("show_all_queue", false);
       const selected = s("selected_name", "");
 
@@ -38,6 +39,7 @@ async function dispatch(
         if (bi.name === selected || !selected) {
           const qArgs = showAll ? ["status", "--all"] : ["status"];
           queue_by_bottle[bi.name] = bk.queueCmd(bi.image, qArgs);
+          cpu_tune_by_bottle[bi.name] = bk.getBottleCpuTune(bi);
         }
       }
       return {
@@ -47,6 +49,7 @@ async function dispatch(
         host,
         audio_by_bottle,
         queue_by_bottle,
+        cpu_tune_by_bottle,
       };
     }
 
@@ -264,6 +267,19 @@ async function dispatch(
 
     case "queue_diff":
       return { ok: true, diff: bk.queueDiff(s("image"), n("cid", 0)) };
+
+    case "get_cpu_tune": {
+      const bi = bk.listBottles().find((x) => x.name === s("name"));
+      if (!bi) throw new bk.BackendError(`找不到 Bottle: ${s("name")}`);
+      return bk.getBottleCpuTune(bi);
+    }
+
+    case "set_cpu_tune":
+      return bk.setBottleCpuTune(s("name"), {
+        cpu_shares: params.cpu_shares != null ? n("cpu_shares") : undefined,
+        pin_mode: params.pin_mode != null ? s("pin_mode") : undefined,
+        log,
+      });
 
     case "swap_cmd":
       return bk.swapCmd(s("image"), (params.subargs as string[]) ?? []);

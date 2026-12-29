@@ -2468,3 +2468,178 @@ export function regSyncBottle(name: string, action: string, log?: LogFn): Record
   }
   throw new BackendError(`未知的登錄檔同步動作: ${action}`);
 }
+
+// ---- Dynamic VM CPU Scheduling & Hybrid P-Core Pool Tuning ----
+export interface HostCpuTopology {
+  total_cpus: number;
+  is_hybrid: boolean;
+  p_cpus: number[];
+  e_cpus: number[];
+  p_cpuset: string;
+  e_cpuset: string;
+  all_cpuset: string;
+  cgroup_v2: boolean;
+  default_shares: number;
+}
+
+function formatCpuRanges(cpus: number[]): string {
+  if (cpus.length === 0) return "";
+  const sorted = [...cpus].sort((a, b) => a - b);
+  const parts: string[] = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === prev + 1) {
+      prev = sorted[i];
+    } else {
+      parts.push(start === prev ? `${start}` : `${start}-${prev}`);
+      start = prev = sorted[i];
+    }
+  }
+  parts.push(start === prev ? `${start}` : `${start}-${prev}`);
+  return parts.join(",");
+}
+
+let cachedCpuTopo: HostCpuTopology | null = null;
+
+export function getHostCpuTopology(): HostCpuTopology {
+  if (cachedCpuTopo) return cachedCpuTopo;
+  const sysCpuDir = "/sys/devices/system/cpu";
+  const allCpus: number[] = [];
+  const freqs: Map<number, number> = new Map();
+
+  try {
+    for (const ent of readdirSync(sysCpuDir)) {
+      const m = /^cpu(\d+)$/.exec(ent);
+      if (!m) continue;
+      const cid = Number(m[1]);
+      allCpus.push(cid);
+      const fpath = join(sysCpuDir, ent, "cpufreq", "cpuinfo_max_freq");
+      if (existsSync(fpath)) {
+        const khz = Number(readFileSync(fpath, "utf8").trim());
+        if (Number.isFinite(khz) && khz > 0) freqs.set(cid, khz);
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  allCpus.sort((a, b) => a - b);
+
+  let isHybrid = false;
+  let pCpus: number[] = [...allCpus];
+  let eCpus: number[] = [];
+
+  if (freqs.size >= 2) {
+    const vals = Array.from(freqs.values());
+    const maxF = Math.max(...vals);
+    const minF = Math.min(...vals);
+    /* Require >=15% max-frequency split so minor single-core turbo bins aren't misread as hybrid */
+    if (minF > 0 && maxF >= minF * 1.15) {
+      const mid = (maxF + minF) / 2;
+      const p: number[] = [];
+      const e: number[] = [];
+      for (const cid of allCpus) {
+        const f = freqs.get(cid) ?? maxF;
+        if (f >= mid) p.push(cid);
+        else e.push(cid);
+      }
+      if (p.length > 0 && e.length > 0) {
+        isHybrid = true;
+        pCpus = p;
+        eCpus = e;
+      }
+    }
+  }
+
+  const cgroupV2 = existsSync("/sys/fs/cgroup/cgroup.controllers");
+  cachedCpuTopo = {
+    total_cpus: allCpus.length,
+    is_hybrid: isHybrid,
+    p_cpus: pCpus,
+    e_cpus: eCpus,
+    p_cpuset: formatCpuRanges(pCpus),
+    e_cpuset: formatCpuRanges(eCpus),
+    all_cpuset: formatCpuRanges(allCpus),
+    cgroup_v2: cgroupV2,
+    default_shares: cgroupV2 ? 100 : 1024,
+  };
+  return cachedCpuTopo;
+}
+
+export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
+  const topo = getHostCpuTopology();
+  let cpuShares = topo.default_shares;
+
+  const schedArgs = [...VIRSH, "schedinfo", b.vm_name];
+  if (b.state !== "running") schedArgs.push("--config");
+  const sr = runSync(schedArgs, { check: false, timeoutMs: 5000 });
+  if (sr.returncode === 0) {
+    const m = /cpu_shares\s*:\s*(\d+)/.exec(sr.stdout);
+    if (m) cpuShares = Number(m[1]);
+  }
+
+  let pinMode = "auto";
+  if (topo.is_hybrid && topo.p_cpuset) {
+    const pinArgs = [...VIRSH, "vcpupin", b.vm_name];
+    if (b.state !== "running") pinArgs.push("--config");
+    const pr = runSync(pinArgs, { check: false, timeoutMs: 5000 });
+    if (pr.returncode === 0) {
+      const sets: string[] = [];
+      for (const line of pr.stdout.split("\n")) {
+        const pm = /^\s*\d+\s+(\S+)/.exec(line);
+        if (pm) sets.push(pm[1].trim());
+      }
+      if (sets.length > 0 && sets.every((cs) => cs === topo.p_cpuset)) {
+        pinMode = "pcores";
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    cpu_shares: cpuShares,
+    default_shares: topo.default_shares,
+    cgroup_v2: topo.cgroup_v2,
+    pin_mode: pinMode,
+    is_hybrid: topo.is_hybrid,
+    total_cpus: topo.total_cpus,
+    p_count: topo.p_cpus.length,
+    e_count: topo.e_cpus.length,
+    p_cpuset: topo.p_cpuset,
+    e_cpuset: topo.e_cpuset,
+    all_cpuset: topo.all_cpuset,
+  };
+}
+
+export function setBottleCpuTune(
+  name: string,
+  opts: { cpu_shares?: number; pin_mode?: string; log?: LogFn } = {},
+): Record<string, unknown> {
+  const b = listBottles().find((x) => x.name === name);
+  if (!b) throw new BackendError(`找不到 Bottle: ${name}`);
+  const topo = getHostCpuTopology();
+  const isLive = b.state === "running";
+  const scopeFlags = isLive ? ["--live", "--config"] : ["--config"];
+
+  if (opts.cpu_shares !== undefined && Number.isFinite(opts.cpu_shares)) {
+    const minS = topo.cgroup_v2 ? 10 : 128;
+    const maxS = topo.cgroup_v2 ? 10000 : 262144;
+    const val = Math.max(minS, Math.min(maxS, Math.round(opts.cpu_shares)));
+    opts.log?.(`設定 ${b.vm_name} CPU 排程權重 -> ${val}${isLive ? " (即時生效)" : " (下次開機生效)"}`);
+    runSync([...VIRSH, "schedinfo", b.vm_name, "--set", `cpu_shares=${val}`, ...scopeFlags], { timeoutMs: 8000 });
+  }
+
+  if (opts.pin_mode !== undefined && topo.all_cpuset) {
+    const wantP = opts.pin_mode === "pcores" && topo.is_hybrid && Boolean(topo.p_cpuset);
+    const targetSet = wantP ? topo.p_cpuset : topo.all_cpuset;
+    const vcnt = Math.max(1, b.vcpus || 4);
+    opts.log?.(
+      `設定 ${b.vm_name} (${vcnt} vCPU) 核心池 -> ${wantP ? `僅限 P 核 (${targetSet})` : `全部核心 (${targetSet})`}${isLive ? " (即時生效)" : " (下次開機生效)"}`,
+    );
+    for (let v = 0; v < vcnt; v++) {
+      runSync([...VIRSH, "vcpupin", b.vm_name, String(v), targetSet, ...scopeFlags], { timeoutMs: 8000 });
+    }
+  }
+
+  return getBottleCpuTune(b);
+}
