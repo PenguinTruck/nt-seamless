@@ -281,6 +281,9 @@ async function dispatch(
         log,
       });
 
+    case "authorize_cpu_slice":
+      return await bk.authorizeVmCpuSlice(s("name") || undefined, log);
+
     case "swap_cmd":
       return bk.swapCmd(s("image"), (params.subargs as string[]) ?? []);
 

@@ -81,6 +81,11 @@ export const NT_RAIL_CLIENT = resolveTool("NT_RAIL_CLIENT", "nt-rail/nt-rail-cli
 export const NT_AUDIO_HOST = resolveTool("NT_AUDIO_HOST", "nt-audio/nt-audio-host", "audio/nt-audio-host", "nt-audio-host");
 export const NT_HDA_HOST = resolveTool("NT_HDA_HOST", "nt-audio/nt-hda-host", "audio/nt-hda-host", "nt-hda-host");
 export const NT_AUDIO_INSTALL_RT = resolveTool("NT_AUDIO_INSTALL_RT", "nt-audio/scripts/install-rt.sh", "audio/install-rt.sh");
+export const NT_VM_CPU_POLKIT_SH = resolveTool(
+  "NT_VM_CPU_POLKIT_SH",
+  "nt-seamless/scripts/install-vm-cpu-polkit.sh",
+  "orchestrator/scripts/install-vm-cpu-polkit.sh",
+);
 export const NT_VK_HOST = resolveTool("NT_VK_HOST", "penguin-vgpu/host/nt-vk-host", "gpu/nt-vk-host", "nt-vk-host");
 export const NT_BALLOON = resolveTool("NT_BALLOON", "nt-rail/src/nt_balloon.py", "linux-client/nt_balloon.py");
 export const NT_URL_OPEN_EXE = resolveTool("NT_URL_OPEN_EXE", "nt-shm-agent/nt-url-open.exe", "win-agent/nt-url-open.exe");
@@ -2694,4 +2699,34 @@ export function setBottleCpuTune(
   }
 
   return getBottleCpuTune(b);
+}
+
+export async function authorizeVmCpuSlice(name?: string, log?: LogFn): Promise<Record<string, unknown>> {
+  if (!isFile(NT_VM_CPU_POLKIT_SH)) throw new BackendError(`找不到 VM CPU 排程授權腳本: ${NT_VM_CPU_POLKIT_SH}`);
+  const b = name ? listBottles().find((x) => x.name === name) : undefined;
+  const initWeight = b ? String((getBottleCpuTune(b).cpu_shares as number) || 100) : "";
+  const pkexec = Bun.which("pkexec");
+  if (pkexec) {
+    log?.(`透過 pkexec 請求授權調整 machine.slice CPUWeight: ${NT_VM_CPU_POLKIT_SH}`);
+    const args = initWeight ? [pkexec, NT_VM_CPU_POLKIT_SH, initWeight] : [pkexec, NT_VM_CPU_POLKIT_SH];
+    const r = runSync(args, {
+      check: false,
+      timeoutMs: 180000,
+      env: envCopy({ DISPLAY: process.env.DISPLAY || ":0" }),
+    });
+    if (r.returncode === 0) {
+      if (r.stdout.trim()) log?.(r.stdout.trim());
+      return b ? getBottleCpuTune(b) : { ok: true, method: "pkexec", slice_weight: readCgroupWeight("machine.slice") };
+    }
+    const err = (r.stderr || r.stdout || "").trim();
+    if (r.returncode === 126 || err.toLowerCase().includes("dismissed")) {
+      throw new BackendError("已取消系統排程權重授權");
+    }
+    log?.(`pkexec 無法完成授權 (${err || `rc=${r.returncode}`})，改開啟系統終端機執行 sudo ...`);
+  }
+  const qScript = "'" + NT_VM_CPU_POLKIT_SH.replaceAll("'", "'\\''") + "'";
+  const cmd = `sudo ${qScript} ${initWeight}; rc=$?; echo ''; if [ $rc -eq 0 ]; then echo 'VM 排程權重授權完成！'; else echo "失敗 (rc=$rc)"; fi; read -rp '按 Enter 關閉視窗...' _`;
+  const term = launchInTerminal(cmd);
+  log?.(`已開啟終端機 (${term}) 執行 VM 排程權重授權腳本`);
+  return { ok: true, method: "terminal", terminal: term };
 }
