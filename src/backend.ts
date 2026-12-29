@@ -2566,6 +2566,37 @@ export function getHostCpuTopology(): HostCpuTopology {
   return cachedCpuTopo;
 }
 
+function readCgroupWeight(slice: string): number | null {
+  try {
+    const p = `/sys/fs/cgroup/${slice}/cpu.weight`;
+    if (!existsSync(p)) return null;
+    const v = Number(readFileSync(p, "utf8").trim());
+    return Number.isFinite(v) && v > 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function syncMachineSliceWeight(target: number, log?: LogFn): { ok: boolean; weight: number | null } {
+  const cur = readCgroupWeight("machine.slice");
+  if (cur !== null && cur === target) return { ok: true, weight: cur };
+  const sysctl = Bun.which("systemctl");
+  if (!sysctl) return { ok: false, weight: cur };
+  const r = runSync([sysctl, "set-property", "--no-ask-password", "machine.slice", `CPUWeight=${target}`], {
+    check: false,
+    timeoutMs: 5000,
+  });
+  const after = readCgroupWeight("machine.slice");
+  if (r.returncode === 0) {
+    log?.(`同步系統 machine.slice CPUWeight -> ${after ?? target}（跨 user.slice 生效）`);
+    return { ok: true, weight: after ?? target };
+  }
+  log?.(
+    `注意：machine.slice 權重仍為 ${after ?? "?"}（需授權後才能高於 Linux user.slice，請按「授權系統權重」或執行 sudo systemctl set-property machine.slice CPUWeight=${target}）`,
+  );
+  return { ok: false, weight: after };
+}
+
 export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
   const topo = getHostCpuTopology();
   let cpuShares = topo.default_shares;
@@ -2595,11 +2626,21 @@ export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
     }
   }
 
+  const sliceWeight = topo.cgroup_v2 ? readCgroupWeight("machine.slice") : null;
+  const userSliceWeight = topo.cgroup_v2 ? readCgroupWeight("user.slice") : null;
+  const sliceSynced =
+    !topo.cgroup_v2 ||
+    sliceWeight === null ||
+    (cpuShares >= topo.default_shares ? sliceWeight >= cpuShares : sliceWeight <= cpuShares);
+
   return {
     ok: true,
     cpu_shares: cpuShares,
     default_shares: topo.default_shares,
     cgroup_v2: topo.cgroup_v2,
+    slice_weight: sliceWeight,
+    user_slice_weight: userSliceWeight,
+    slice_synced: sliceSynced,
     pin_mode: pinMode,
     is_hybrid: topo.is_hybrid,
     total_cpus: topo.total_cpus,
@@ -2615,7 +2656,8 @@ export function setBottleCpuTune(
   name: string,
   opts: { cpu_shares?: number; pin_mode?: string; log?: LogFn } = {},
 ): Record<string, unknown> {
-  const b = listBottles().find((x) => x.name === name);
+  const allBottles = listBottles();
+  const b = allBottles.find((x) => x.name === name);
   if (!b) throw new BackendError(`找不到 Bottle: ${name}`);
   const topo = getHostCpuTopology();
   const isLive = b.state === "running";
@@ -2627,6 +2669,16 @@ export function setBottleCpuTune(
     const val = Math.max(minS, Math.min(maxS, Math.round(opts.cpu_shares)));
     opts.log?.(`設定 ${b.vm_name} CPU 排程權重 -> ${val}${isLive ? " (即時生效)" : " (下次開機生效)"}`);
     runSync([...VIRSH, "schedinfo", b.vm_name, "--set", `cpu_shares=${val}`, ...scopeFlags], { timeoutMs: 8000 });
+    if (topo.cgroup_v2) {
+      let sliceTarget = val;
+      for (const other of allBottles) {
+        if (other.name === b.name || other.state !== "running") continue;
+        const osr = runSync([...VIRSH, "schedinfo", other.vm_name], { check: false, timeoutMs: 3000 });
+        const om = /cpu_shares\s*:\s*(\d+)/.exec(osr.stdout);
+        if (om) sliceTarget = Math.max(sliceTarget, Number(om[1]));
+      }
+      syncMachineSliceWeight(Math.max(minS, Math.min(maxS, sliceTarget)), opts.log);
+    }
   }
 
   if (opts.pin_mode !== undefined && topo.all_cpuset) {
