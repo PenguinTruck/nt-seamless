@@ -14,6 +14,7 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
@@ -293,6 +294,7 @@ export interface BottleInfo {
   wineprefix: string;
   reg_pending: boolean;
   reg_pending_count: number;
+  shm_max_fps: number;
   memstats?: Record<string, number>;
 }
 
@@ -828,6 +830,7 @@ export function listBottles(opts: { includeMemstats?: boolean } = {}): BottleInf
       wineprefix: m.wineprefix,
       reg_pending: pendReg.has_pending,
       reg_pending_count: pCnt,
+      shm_max_fps: Number(m.shm_max_fps || 0),
       ...(memstats ? { memstats } : {}),
     });
   }
@@ -2749,4 +2752,47 @@ export async function authorizeVmCpuSlice(name?: string, log?: LogFn): Promise<R
   const term = launchInTerminal(cmd);
   log?.(`已開啟終端機 (${term}) 執行 VM 排程權重授權腳本`);
   return { ok: true, method: "terminal", terminal: term };
+}
+
+/* NtShmHeader.max_fps lives at byte offset 28 (7 * sizeof(uint32_t)) */
+const SHM_MAX_FPS_OFFSET = 28;
+
+export function writeShmMaxFps(shmemPath: string, maxFps: number): boolean {
+  if (!shmemPath || !existsSync(shmemPath)) return false;
+  let fd = -1;
+  try {
+    fd = openSync(shmemPath, "r+");
+    const buf = Buffer.alloc(4);
+    buf.writeUInt32LE(Math.max(0, Math.min(240, Math.round(maxFps))), 0);
+    writeSync(fd, buf, 0, 4, SHM_MAX_FPS_OFFSET);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+export function setBottleMaxFps(
+  name: string,
+  maxFps: number,
+  log?: LogFn,
+): Record<string, unknown> {
+  const b = listBottles().find((x) => x.name === name);
+  if (!b) throw new BackendError(`找不到 Bottle: ${name}`);
+  const val = Number.isFinite(maxFps) ? Math.max(0, Math.min(240, Math.round(maxFps))) : 0;
+  const m = loadOrInitManifest(b.name, { image: b.image, backing: b.backing });
+  m.shm_max_fps = val;
+  saveManifest(m);
+  const applied = b.shmem_path ? writeShmMaxFps(b.shmem_path, val) : false;
+  log?.(
+    `設定 ${b.vm_name} 活躍畫面幀率上限 -> ${val === 0 ? "不限（原生）" : `${val} FPS`}${applied ? "（共享記憶體即時生效）" : "（下次啟動套用）"}`,
+  );
+  return { ok: true, shm_max_fps: val, live_applied: applied };
 }

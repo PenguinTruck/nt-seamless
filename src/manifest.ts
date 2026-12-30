@@ -68,6 +68,7 @@ export interface BottleManifest {
   audio_backend: string; // "auto" | "jack" | "pipewire" | "pulse" | "alsa"
   audio_mic_mode: string; // "auto" | "shm-vcable" | "rdp-audin" | "off"
   audio_latency_ms: number; // 0 = minimum automatic
+  shm_max_fps: number; // 0 = unlimited, or 60 / 30 / 15 / 3
   created_at: number;
   last_runner_switch_at: number;
   last_reg_sync_at: number;
@@ -92,6 +93,7 @@ const KNOWN_FIELDS = new Set<keyof BottleManifest>([
   "audio_backend",
   "audio_mic_mode",
   "audio_latency_ms",
+  "shm_max_fps",
   "created_at",
   "last_runner_switch_at",
   "last_reg_sync_at",
@@ -121,6 +123,7 @@ function makeDefaultManifest(name: string, image = "", backing = ""): BottleMani
     audio_backend: "auto",
     audio_mic_mode: "auto",
     audio_latency_ms: 0,
+    shm_max_fps: 0,
     created_at: Math.floor(Date.now() / 1000),
     last_runner_switch_at: 0,
     last_reg_sync_at: 0,

@@ -284,6 +284,9 @@ async function dispatch(
     case "authorize_cpu_slice":
       return await bk.authorizeVmCpuSlice(s("name") || undefined, log);
 
+    case "set_max_fps":
+      return bk.setBottleMaxFps(s("name"), n("max_fps", 0), log);
+
     case "swap_cmd":
       return bk.swapCmd(s("image"), (params.subargs as string[]) ?? []);
 
