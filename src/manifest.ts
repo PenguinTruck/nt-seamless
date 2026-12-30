@@ -69,6 +69,9 @@ export interface BottleManifest {
   audio_mic_mode: string; // "auto" | "shm-vcable" | "rdp-audin" | "off"
   audio_latency_ms: number; // 0 = minimum automatic
   shm_max_fps: number; // 0 = unlimited, or 60 / 30 / 15 / 3
+  auto_power_saver: boolean; // follow Linux power-saver profile (auto E-cores + low weight)
+  ac_cpu_shares: number; // saved AC/normal cpu_shares (0 = unset)
+  ac_pin_mode: string; // saved AC/normal pin_mode ("auto" | "pcores" | "ecores" | "")
   created_at: number;
   last_runner_switch_at: number;
   last_reg_sync_at: number;
@@ -94,6 +97,9 @@ const KNOWN_FIELDS = new Set<keyof BottleManifest>([
   "audio_mic_mode",
   "audio_latency_ms",
   "shm_max_fps",
+  "auto_power_saver",
+  "ac_cpu_shares",
+  "ac_pin_mode",
   "created_at",
   "last_runner_switch_at",
   "last_reg_sync_at",
@@ -124,6 +130,9 @@ function makeDefaultManifest(name: string, image = "", backing = ""): BottleMani
     audio_mic_mode: "auto",
     audio_latency_ms: 0,
     shm_max_fps: 0,
+    auto_power_saver: false,
+    ac_cpu_shares: 0,
+    ac_pin_mode: "",
     created_at: Math.floor(Date.now() / 1000),
     last_runner_switch_at: 0,
     last_reg_sync_at: 0,

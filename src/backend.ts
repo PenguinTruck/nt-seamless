@@ -929,6 +929,9 @@ function buildDomainXml(opts: {
       <relaxed state='on'/>
       <vapic state='on'/>
       <spinlocks state='on' retries='8191'/>
+      <vpindex state='on'/>
+      <synic state='on'/>
+      <stimer state='on'/>
     </hyperv>
     <vmport state='off'/>
   </features>
@@ -2623,71 +2626,32 @@ function probeCanTuneMachineSlice(): boolean {
   return r.returncode === 0;
 }
 
-export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
-  const topo = getHostCpuTopology();
-  let cpuShares = topo.default_shares;
-
-  const schedArgs = [...VIRSH, "schedinfo", b.vm_name];
-  if (b.state !== "running") schedArgs.push("--config");
-  const sr = runSync(schedArgs, { check: false, timeoutMs: 5000 });
-  if (sr.returncode === 0) {
-    const m = /cpu_shares\s*:\s*(\d+)/.exec(sr.stdout);
-    if (m) cpuShares = Number(m[1]);
-  }
-
-  let pinMode = "auto";
-  if (topo.is_hybrid && topo.p_cpuset) {
-    const pinArgs = [...VIRSH, "vcpupin", b.vm_name];
-    if (b.state !== "running") pinArgs.push("--config");
-    const pr = runSync(pinArgs, { check: false, timeoutMs: 5000 });
-    if (pr.returncode === 0) {
-      const sets: string[] = [];
-      for (const line of pr.stdout.split("\n")) {
-        const pm = /^\s*\d+\s+(\S+)/.exec(line);
-        if (pm) sets.push(pm[1].trim());
-      }
-      if (sets.length > 0 && sets.every((cs) => cs === topo.p_cpuset)) {
-        pinMode = "pcores";
-      }
+function detectHostPowerSaver(): boolean {
+  try {
+    const epp = "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference";
+    if (existsSync(epp)) {
+      const v = readFileSync(epp, "utf8").trim();
+      if (v === "power") return true;
+      return false;
     }
+    const pp = "/sys/firmware/acpi/platform_profile";
+    if (existsSync(pp)) {
+      if (readFileSync(pp, "utf8").trim() === "low-power") return true;
+    }
+  } catch {
+    /* ignore */
   }
-
-  const sliceWeight = topo.cgroup_v2 ? readCgroupWeight("machine.slice") : null;
-  const userSliceWeight = topo.cgroup_v2 ? readCgroupWeight("user.slice") : null;
-  const canTuneSlice = topo.cgroup_v2 ? probeCanTuneMachineSlice() : true;
-  const sliceSynced =
-    !topo.cgroup_v2 ||
-    sliceWeight === null ||
-    (cpuShares >= topo.default_shares ? sliceWeight >= cpuShares : sliceWeight <= cpuShares);
-
-  return {
-    ok: true,
-    cpu_shares: cpuShares,
-    default_shares: topo.default_shares,
-    cgroup_v2: topo.cgroup_v2,
-    slice_weight: sliceWeight,
-    user_slice_weight: userSliceWeight,
-    can_tune_slice: canTuneSlice,
-    slice_synced: sliceSynced,
-    pin_mode: pinMode,
-    is_hybrid: topo.is_hybrid,
-    total_cpus: topo.total_cpus,
-    p_count: topo.p_cpus.length,
-    e_count: topo.e_cpus.length,
-    p_cpuset: topo.p_cpuset,
-    e_cpuset: topo.e_cpuset,
-    all_cpuset: topo.all_cpuset,
-  };
+  return false;
 }
 
-export function setBottleCpuTune(
-  name: string,
-  opts: { cpu_shares?: number; pin_mode?: string; log?: LogFn } = {},
-): Record<string, unknown> {
-  const allBottles = listBottles();
-  const b = allBottles.find((x) => x.name === name);
-  if (!b) throw new BackendError(`找不到 Bottle: ${name}`);
-  const topo = getHostCpuTopology();
+const lastAutoPowerState: Map<string, boolean> = new Map();
+
+function applyCpuTuneRaw(
+  b: BottleInfo,
+  allBottles: BottleInfo[],
+  topo: HostCpuTopology,
+  opts: { cpu_shares?: number; pin_mode?: string; log?: LogFn },
+): void {
   const isLive = b.state === "running";
   const scopeFlags = isLive ? ["--live", "--config"] : ["--config"];
 
@@ -2711,13 +2675,171 @@ export function setBottleCpuTune(
 
   if (opts.pin_mode !== undefined && topo.all_cpuset) {
     const wantP = opts.pin_mode === "pcores" && topo.is_hybrid && Boolean(topo.p_cpuset);
-    const targetSet = wantP ? topo.p_cpuset : topo.all_cpuset;
+    const wantE = opts.pin_mode === "ecores" && topo.is_hybrid && Boolean(topo.e_cpuset);
+    const targetSet = wantP ? topo.p_cpuset : wantE ? topo.e_cpuset : topo.all_cpuset;
+    const label = wantP ? `僅限 P 核 (${targetSet})` : wantE ? `僅限 E 核 (${targetSet})` : `全部核心 (${targetSet})`;
     const vcnt = Math.max(1, b.vcpus || 4);
-    opts.log?.(
-      `設定 ${b.vm_name} (${vcnt} vCPU) 核心池 -> ${wantP ? `僅限 P 核 (${targetSet})` : `全部核心 (${targetSet})`}${isLive ? " (即時生效)" : " (下次開機生效)"}`,
-    );
+    opts.log?.(`設定 ${b.vm_name} (${vcnt} vCPU) 核心池 -> ${label}${isLive ? " (即時生效)" : " (下次開機生效)"}`);
     for (let v = 0; v < vcnt; v++) {
       runSync([...VIRSH, "vcpupin", b.vm_name, String(v), targetSet, ...scopeFlags], { timeoutMs: 8000 });
+    }
+  }
+}
+
+function readBottleLiveCpuTune(b: BottleInfo, topo: HostCpuTopology): { cpuShares: number; pinMode: string } {
+  let cpuShares = topo.default_shares;
+  const schedArgs = [...VIRSH, "schedinfo", b.vm_name];
+  if (b.state !== "running") schedArgs.push("--config");
+  const sr = runSync(schedArgs, { check: false, timeoutMs: 5000 });
+  if (sr.returncode === 0) {
+    const m = /cpu_shares\s*:\s*(\d+)/.exec(sr.stdout);
+    if (m) cpuShares = Number(m[1]);
+  }
+
+  let pinMode = "auto";
+  if (topo.is_hybrid && topo.p_cpuset) {
+    const pinArgs = [...VIRSH, "vcpupin", b.vm_name];
+    if (b.state !== "running") pinArgs.push("--config");
+    const pr = runSync(pinArgs, { check: false, timeoutMs: 5000 });
+    if (pr.returncode === 0) {
+      const sets: string[] = [];
+      for (const line of pr.stdout.split("\n")) {
+        const pm = /^\s*\d+\s+(\S+)/.exec(line);
+        if (pm) sets.push(pm[1].trim());
+      }
+      if (sets.length > 0 && sets.every((cs) => cs === topo.p_cpuset)) {
+        pinMode = "pcores";
+      } else if (topo.e_cpuset && sets.length > 0 && sets.every((cs) => cs === topo.e_cpuset)) {
+        pinMode = "ecores";
+      }
+    }
+  }
+  return { cpuShares, pinMode };
+}
+
+export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
+  const topo = getHostCpuTopology();
+  const m = loadOrInitManifest(b.name, { image: b.image, backing: b.backing });
+  const hostPowerSaver = detectHostPowerSaver();
+  const autoPowerSaver = Boolean(m.auto_power_saver);
+
+  /* Auto-follow host power-saver transitions live when enabled */
+  if (autoPowerSaver && b.state === "running") {
+    const prev = lastAutoPowerState.get(b.name);
+    if (prev !== hostPowerSaver) {
+      lastAutoPowerState.set(b.name, hostPowerSaver);
+      const allBottles = listBottles();
+      const cur = readBottleLiveCpuTune(b, topo);
+      if (hostPowerSaver) {
+        if (!m.ac_cpu_shares) m.ac_cpu_shares = cur.cpuShares;
+        if (!m.ac_pin_mode) m.ac_pin_mode = cur.pinMode === "ecores" ? "auto" : cur.pinMode;
+        saveManifest(m);
+        const lowS = Math.max(10, Math.round(topo.default_shares / 2));
+        applyCpuTuneRaw(b, allBottles, topo, {
+          cpu_shares: lowS,
+          pin_mode: topo.is_hybrid ? "ecores" : "auto",
+        });
+      } else if (prev === true) {
+        applyCpuTuneRaw(b, allBottles, topo, {
+          cpu_shares: m.ac_cpu_shares || topo.default_shares,
+          pin_mode: m.ac_pin_mode || "auto",
+        });
+      }
+    }
+  }
+
+  const { cpuShares, pinMode } = readBottleLiveCpuTune(b, topo);
+  const sliceWeight = topo.cgroup_v2 ? readCgroupWeight("machine.slice") : null;
+  const userSliceWeight = topo.cgroup_v2 ? readCgroupWeight("user.slice") : null;
+  const canTuneSlice = topo.cgroup_v2 ? probeCanTuneMachineSlice() : true;
+  const sliceSynced =
+    !topo.cgroup_v2 ||
+    sliceWeight === null ||
+    (cpuShares >= topo.default_shares ? sliceWeight >= cpuShares : sliceWeight <= cpuShares);
+
+  return {
+    ok: true,
+    cpu_shares: cpuShares,
+    default_shares: topo.default_shares,
+    cgroup_v2: topo.cgroup_v2,
+    slice_weight: sliceWeight,
+    user_slice_weight: userSliceWeight,
+    can_tune_slice: canTuneSlice,
+    slice_synced: sliceSynced,
+    pin_mode: pinMode,
+    auto_power_saver: autoPowerSaver,
+    host_power_saver: hostPowerSaver,
+    ac_cpu_shares: m.ac_cpu_shares || topo.default_shares,
+    ac_pin_mode: m.ac_pin_mode || "auto",
+    is_hybrid: topo.is_hybrid,
+    total_cpus: topo.total_cpus,
+    p_count: topo.p_cpus.length,
+    e_count: topo.e_cpus.length,
+    p_cpuset: topo.p_cpuset,
+    e_cpuset: topo.e_cpuset,
+    all_cpuset: topo.all_cpuset,
+  };
+}
+
+export function setBottleCpuTune(
+  name: string,
+  opts: { cpu_shares?: number; pin_mode?: string; auto_power_saver?: boolean; log?: LogFn } = {},
+): Record<string, unknown> {
+  const allBottles = listBottles();
+  const b = allBottles.find((x) => x.name === name);
+  if (!b) throw new BackendError(`找不到 Bottle: ${name}`);
+  const topo = getHostCpuTopology();
+  const m = loadOrInitManifest(b.name, { image: b.image, backing: b.backing });
+  const hostPowerSaver = detectHostPowerSaver();
+
+  if (opts.auto_power_saver !== undefined) {
+    const wantAuto = Boolean(opts.auto_power_saver);
+    const wasAuto = Boolean(m.auto_power_saver);
+    m.auto_power_saver = wantAuto;
+    if (wantAuto && !wasAuto) {
+      const cur = readBottleLiveCpuTune(b, topo);
+      if (!m.ac_cpu_shares) m.ac_cpu_shares = cur.cpuShares;
+      if (!m.ac_pin_mode) m.ac_pin_mode = cur.pinMode === "ecores" ? "auto" : cur.pinMode;
+      saveManifest(m);
+      lastAutoPowerState.set(b.name, hostPowerSaver);
+      opts.log?.(`已啟用自動跟隨系統省電模式（目前主機：${hostPowerSaver ? "power-saver" : "一般模式"}）`);
+      if (hostPowerSaver) {
+        const lowS = Math.max(10, Math.round(topo.default_shares / 2));
+        applyCpuTuneRaw(b, allBottles, topo, {
+          cpu_shares: lowS,
+          pin_mode: topo.is_hybrid ? "ecores" : "auto",
+          log: opts.log,
+        });
+        return getBottleCpuTune(b);
+      }
+    } else if (!wantAuto && wasAuto) {
+      saveManifest(m);
+      lastAutoPowerState.delete(b.name);
+      opts.log?.("已關閉自動跟隨系統省電模式");
+      if (hostPowerSaver && (m.ac_cpu_shares || m.ac_pin_mode)) {
+        applyCpuTuneRaw(b, allBottles, topo, {
+          cpu_shares: m.ac_cpu_shares || topo.default_shares,
+          pin_mode: m.ac_pin_mode || "auto",
+          log: opts.log,
+        });
+        return getBottleCpuTune(b);
+      }
+    } else {
+      saveManifest(m);
+    }
+  }
+
+  if (opts.cpu_shares !== undefined || opts.pin_mode !== undefined) {
+    applyCpuTuneRaw(b, allBottles, topo, opts);
+    /* Remember explicit user choice as their normal AC preference when not auto-overridden */
+    if (!m.auto_power_saver || !hostPowerSaver) {
+      if (opts.cpu_shares !== undefined && Number.isFinite(opts.cpu_shares)) {
+        m.ac_cpu_shares = Math.round(opts.cpu_shares);
+      }
+      if (opts.pin_mode !== undefined) {
+        m.ac_pin_mode = opts.pin_mode;
+      }
+      saveManifest(m);
     }
   }
 

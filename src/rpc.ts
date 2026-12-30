@@ -278,6 +278,7 @@ async function dispatch(
       return bk.setBottleCpuTune(s("name"), {
         cpu_shares: params.cpu_shares != null ? n("cpu_shares") : undefined,
         pin_mode: params.pin_mode != null ? s("pin_mode") : undefined,
+        auto_power_saver: params.auto_power_saver != null ? Boolean(params.auto_power_saver) : undefined,
         log,
       });
 
