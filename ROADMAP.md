@@ -55,3 +55,14 @@
 - **無頭 Shell 模式**：將 `Winlogon\Shell` 從 `explorer.exe` 改為自製輕量啟動器，省去 Windows 桌面與工作列記憶體消耗。
 - **RAM Snapshot 秒開（`nt-layer.sh save / restore`）**：預先開機至待機狀態並存下記憶體快照，達成 1~2 秒冷啟動體驗。
 - **音訊無縫橋接**：針對有音訊需求的應用，搭配 PulseAudio / PipeWire 低延遲串流或獨立網路音訊通道。
+
+## 實驗性項目與省電實測紀錄
+
+- **實驗性：`invtsc` + 原生 TSC 頻率鎖定（未納入預設範本）**：
+  - 在單機測試環境可將 `<cpu mode='host-passthrough' migratable='off'>` 搭配 `<feature policy='require' name='invtsc'/>` 與 `<timer name='tsc' present='yes' mode='native' frequency='<本機基準TSC_Hz>'/>` 啟用。
+  - **實測結論**：對 Windows 11 待機喚醒次數無改善（4 vCPU 仍維持 ~2,100/s），因此不寫入預設 Bottle 範本；但因同時鎖定基準 TSC 頻率不會觸發 QEMU migration blocker，且有助於遊戲／反作弊環境的 RDTSC 計時穩定度（跨不同 CPU 主機複製 XML 時需重新校準 `frequency`）。
+- **已實測並撤除：`kvm.halt_poll_ns = 0`**：
+  - Linux KVM 預設 `halt_poll_ns_shrink = 2` 已會在長待機時自動收縮盲等，強制歸 `0` 在實測下對待機 CPU／喚醒無顯著收益，已自程式碼與系統規則撤除。
+- **後續低優先級魔法：背景 RAM 自動凍結（`virsh suspend` / `resume`）**：
+  - 在標準 KVM（僅 C1 `HLT`、無實體 ACPI C2/C3）下，Windows 11 內核會保留每 vCPU ~500 Hz 的輕量時鐘心跳（4 核合計 ~9% 單核 / ~1 W）。
+  - 未來在發行版層完成獨顯 `D3cold` 與桌面省電（整機壓至 10–15 W 級距）後，可再加入「背景無焦點＋無音訊＋無 C:\ I/O 時自動 RAM 暫停、點視窗 ~5 ms 秒醒」以榨乾最後 ~1 W（約 +12～29 分鐘續航）。
