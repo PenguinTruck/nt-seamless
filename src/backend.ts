@@ -2626,32 +2626,6 @@ function probeCanTuneMachineSlice(): boolean {
   return r.returncode === 0;
 }
 
-const KVM_HALT_POLL_PATH = "/sys/module/kvm/parameters/halt_poll_ns";
-
-function readKvmHaltPollNs(): number | null {
-  try {
-    if (!existsSync(KVM_HALT_POLL_PATH)) return null;
-    const v = Number(readFileSync(KVM_HALT_POLL_PATH, "utf8").trim());
-    return Number.isFinite(v) && v >= 0 ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeKvmHaltPollNs(ns: number, log?: LogFn): boolean {
-  if (!existsSync(KVM_HALT_POLL_PATH)) return false;
-  const val = Math.max(0, Math.min(500000, Math.round(ns)));
-  const cur = readKvmHaltPollNs();
-  if (cur === val) return true;
-  try {
-    writeFileSync(KVM_HALT_POLL_PATH, `${val}\n`);
-    log?.(`即時設定 KVM halt_poll_ns -> ${val} ns (${val === 0 ? "關閉待機盲等空轉" : `${Math.round(val / 1000)} µs`})`);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function detectHostPowerSaver(): boolean {
   try {
     const epp = "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference";
@@ -2765,13 +2739,11 @@ export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
           cpu_shares: lowS,
           pin_mode: topo.is_hybrid ? "ecores" : "auto",
         });
-        writeKvmHaltPollNs(0);
       } else if (prev === true) {
         applyCpuTuneRaw(b, allBottles, topo, {
           cpu_shares: m.ac_cpu_shares || topo.default_shares,
           pin_mode: m.ac_pin_mode || "auto",
         });
-        writeKvmHaltPollNs(200000);
       }
     }
   }
@@ -2780,8 +2752,6 @@ export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
   const sliceWeight = topo.cgroup_v2 ? readCgroupWeight("machine.slice") : null;
   const userSliceWeight = topo.cgroup_v2 ? readCgroupWeight("user.slice") : null;
   const canTuneSlice = topo.cgroup_v2 ? probeCanTuneMachineSlice() : true;
-  const kvmHaltPollNs = readKvmHaltPollNs();
-  const canTuneHaltPoll = existsSync(KVM_HALT_POLL_PATH) ? canRW(KVM_HALT_POLL_PATH) : true;
   const sliceSynced =
     !topo.cgroup_v2 ||
     sliceWeight === null ||
@@ -2795,8 +2765,6 @@ export function getBottleCpuTune(b: BottleInfo): Record<string, unknown> {
     slice_weight: sliceWeight,
     user_slice_weight: userSliceWeight,
     can_tune_slice: canTuneSlice,
-    can_tune_halt_poll: canTuneHaltPoll,
-    kvm_halt_poll_ns: kvmHaltPollNs,
     slice_synced: sliceSynced,
     pin_mode: pinMode,
     auto_power_saver: autoPowerSaver,
@@ -2842,14 +2810,12 @@ export function setBottleCpuTune(
           pin_mode: topo.is_hybrid ? "ecores" : "auto",
           log: opts.log,
         });
-        writeKvmHaltPollNs(0, opts.log);
         return getBottleCpuTune(b);
       }
     } else if (!wantAuto && wasAuto) {
       saveManifest(m);
       lastAutoPowerState.delete(b.name);
       opts.log?.("已關閉自動跟隨系統省電模式");
-      writeKvmHaltPollNs(200000, opts.log);
       if (hostPowerSaver && (m.ac_cpu_shares || m.ac_pin_mode)) {
         applyCpuTuneRaw(b, allBottles, topo, {
           cpu_shares: m.ac_cpu_shares || topo.default_shares,
@@ -2883,14 +2849,11 @@ export function setBottleCpuTune(
 export async function authorizeVmCpuSlice(name?: string, log?: LogFn): Promise<Record<string, unknown>> {
   if (!isFile(NT_VM_CPU_POLKIT_SH)) throw new BackendError(`找不到 VM CPU 排程授權腳本: ${NT_VM_CPU_POLKIT_SH}`);
   const b = name ? listBottles().find((x) => x.name === name) : undefined;
-  const initWeight = b ? String((getBottleCpuTune(b).cpu_shares as number) || 100) : "100";
-  const m = b ? loadOrInitManifest(b.name, { image: b.image, backing: b.backing }) : null;
-  const wantZeroHp = Boolean(m?.auto_power_saver && detectHostPowerSaver());
-  const initHp = wantZeroHp ? "0" : "";
+  const initWeight = b ? String((getBottleCpuTune(b).cpu_shares as number) || 100) : "";
   const pkexec = Bun.which("pkexec");
   if (pkexec) {
-    log?.(`透過 pkexec 請求授權調整 machine.slice 與 KVM halt_poll_ns: ${NT_VM_CPU_POLKIT_SH}`);
-    const args = initHp ? [pkexec, NT_VM_CPU_POLKIT_SH, initWeight, initHp] : [pkexec, NT_VM_CPU_POLKIT_SH, initWeight];
+    log?.(`透過 pkexec 請求授權調整 machine.slice CPUWeight: ${NT_VM_CPU_POLKIT_SH}`);
+    const args = initWeight ? [pkexec, NT_VM_CPU_POLKIT_SH, initWeight] : [pkexec, NT_VM_CPU_POLKIT_SH];
     const r = runSync(args, {
       check: false,
       timeoutMs: 180000,
