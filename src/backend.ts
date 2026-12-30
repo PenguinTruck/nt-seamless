@@ -931,7 +931,12 @@ function buildDomainXml(opts: {
       <spinlocks state='on' retries='8191'/>
       <vpindex state='on'/>
       <synic state='on'/>
-      <stimer state='on'/>
+      <stimer state='on'>
+        <direct state='on'/>
+      </stimer>
+      <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
     </hyperv>
     <vmport state='off'/>
   </features>
